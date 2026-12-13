@@ -1,0 +1,481 @@
+"""Unit tests for parsers, SQLite aggregation, and incremental sync."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from db import UsageDB
+from parsers import (
+    parse_antigravity_transcript,
+    parse_claude_jsonl,
+    parse_codex_jsonl,
+    sync_all,
+)
+
+
+def _iso(ts: int) -> str:
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestParsersAndDB(unittest.TestCase):
+    def test_claude_dedup_and_subagents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".claude" / "projects" / "projA"
+            sub = root / "subagents"
+            sub.mkdir(parents=True)
+
+            main_file = root / "sess1.jsonl"
+            sub_file = sub / "agent-1.jsonl"
+
+            # Same message.id appearing twice (streaming chunk -> final chunk)
+            rows = [
+                {
+                    "type": "assistant",
+                    "sessionId": "sess1",
+                    "timestamp": "2026-12-12T20:00:00Z",
+                    "message": {
+                        "id": "msg_1",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 10,
+                            "cache_creation_input_tokens": 100,
+                            "cache_read_input_tokens": 500,
+                            "output_tokens": 50,
+                            "output_tokens_details": {"thinking_tokens": 20},
+                        },
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "sessionId": "sess1",
+                    "timestamp": "2026-12-12T20:00:02Z",
+                    "message": {
+                        "id": "msg_1",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 10,
+                            "cache_creation_input_tokens": 100,
+                            "cache_read_input_tokens": 500,
+                            "output_tokens": 150,
+                            "output_tokens_details": {"thinking_tokens": 40},
+                        },
+                    },
+                },
+                "malformed json line {{{",
+            ]
+            main_file.write_text(
+                "\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows),
+                encoding="utf-8",
+            )
+
+            sub_file.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "sessionId": "sess1",
+                        "timestamp": "2026-12-12T20:01:00Z",
+                        "message": {
+                            "id": "msg_sub_1",
+                            "model": "claude-sonnet-5-5",
+                            "usage": {
+                                "input_tokens": 5,
+                                "cache_creation_input_tokens": 20,
+                                "cache_read_input_tokens": 30,
+                                "output_tokens": 45,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ev_main = parse_claude_jsonl(main_file)
+            self.assertEqual(len(ev_main), 1)
+            self.assertEqual(ev_main[0]["output_tokens"], 150)
+            self.assertEqual(ev_main[0]["reasoning_tokens"], 40)
+            self.assertEqual(ev_main[0]["total_tokens"], 10 + 100 + 500 + 150)
+
+            ev_sub = parse_claude_jsonl(sub_file)
+            self.assertEqual(len(ev_sub), 1)
+            self.assertEqual(ev_sub[0]["total_tokens"], 100)
+
+    def test_codex_non_cached_math_dedup_and_rate_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "rollout-1.jsonl"
+            lines = [
+                {"timestamp": "2026-12-12T20:00:00Z", "type": "session_meta", "payload": {"id": "codex-s1"}},
+                {"timestamp": "2026-12-12T20:00:01Z", "type": "turn_context", "payload": {"model": "gpt-6.2-astra"}},
+                {
+                    "timestamp": "2026-12-12T20:00:05Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"total_tokens": 1000},
+                            "last_token_usage": {
+                                "input_tokens": 800,
+                                "cached_input_tokens": 600,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 200,
+                                "reasoning_output_tokens": 50,
+                                "total_tokens": 1000,
+                            },
+                        },
+                        "rate_limits": {
+                            "plan_type": "plus",
+                            "primary": {"used_percent": 12.0, "window_minutes": 300, "resets_at": 1797200000},
+                            "secondary": {"used_percent": 30.0, "window_minutes": 10080, "resets_at": 1797500000},
+                            "credits": {"has_credits": True, "unlimited": False, "balance": "200.0"},
+                        },
+                    },
+                },
+                # Duplicate cumulative total -> must be skipped
+                {
+                    "timestamp": "2026-12-12T20:00:06Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"total_tokens": 1000},
+                            "last_token_usage": {
+                                "input_tokens": 800,
+                                "cached_input_tokens": 600,
+                                "output_tokens": 200,
+                                "total_tokens": 1000,
+                            },
+                        },
+                        "rate_limits": {
+                            "plan_type": "plus",
+                            "primary": {"used_percent": 15.0, "window_minutes": 300, "resets_at": 1797200000},
+                            "secondary": {"used_percent": 31.0, "window_minutes": 10080, "resets_at": 1797500000},
+                            "credits": {"has_credits": True, "unlimited": False, "balance": "199.5"},
+                        },
+                    },
+                },
+            ]
+            f.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+
+            events, rl = parse_codex_jsonl(f)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["model"], "gpt-6.2-astra")
+            self.assertEqual(events[0]["input_tokens"], 200)  # 800 - 600
+            self.assertEqual(events[0]["cache_read_tokens"], 600)
+            self.assertEqual(events[0]["output_tokens"], 200)
+            self.assertEqual(events[0]["total_tokens"], 1000)
+
+            self.assertIsNotNone(rl)
+            self.assertEqual(rl["primary_used_pct"], 15.0)
+            self.assertEqual(rl["credits_balance"], "199.5")
+
+    def test_antigravity_pool_split_and_cross_dir_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ag1 = base / ".gemini" / "antigravity" / "brain" / "conv-123" / ".system_generated" / "logs"
+            ag2 = base / ".gemini" / "antigravity-ide" / "brain" / "conv-123" / ".system_generated" / "logs"
+            ag1.mkdir(parents=True)
+            ag2.mkdir(parents=True)
+
+            t_lines = [
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-12T20:00:00Z",
+                    "model": "claude-sonnet-5-5-medium",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 2000,
+                    "output_tokens": 300,
+                },
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-12T20:02:00Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 500,
+                    "cache_read_tokens": 1500,
+                    "output_tokens": 200,
+                },
+            ]
+            content = "\n".join(json.dumps(x) for x in t_lines)
+            (ag1 / "transcript.jsonl").write_text(content, encoding="utf-8")
+            (ag2 / "transcript.jsonl").write_text(content, encoding="utf-8")
+
+            ev1 = parse_antigravity_transcript(ag1 / "transcript.jsonl")
+            self.assertEqual(len(ev1), 2)
+            self.assertEqual(ev1[0]["provider"], "antigravity_partner")
+            self.assertEqual(ev1[1]["provider"], "antigravity_gemini")
+
+            db = UsageDB(base / "usage.db")
+            cfg = {
+                "roots": {
+                    "claude_projects": str(base / ".claude" / "projects"),
+                    "codex_sessions": str(base / ".codex" / "sessions"),
+                    "antigravity_brains": [
+                        str(base / ".gemini" / "antigravity" / "brain"),
+                        str(base / ".gemini" / "antigravity-ide" / "brain"),
+                    ],
+                },
+                "extra_roots": [],
+            }
+            res = sync_all(db, cfg)
+            self.assertEqual(res["files_parsed"], 2)
+
+            dash = db.query_dashboard("all", now_ts=2000000000)
+            self.assertEqual(dash["providers"]["antigravity_partner"]["turns"], 1)
+            self.assertEqual(dash["providers"]["antigravity_partner"]["total_tokens"], 3300)
+            self.assertEqual(dash["providers"]["antigravity_gemini"]["turns"], 1)
+            self.assertEqual(dash["providers"]["antigravity_gemini"]["total_tokens"], 2200)
+
+    def test_incremental_sync_and_time_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            claude_dir = base / "claude"
+            codex_dir = base / "codex"
+            claude_dir.mkdir()
+            codex_dir.mkdir()
+
+            now_ts = int(datetime.datetime(2026, 12, 12, 18, 0, 0).timestamp())
+            ts_2h = now_ts - 2 * 3600
+            ts_2d = now_ts - 2 * 86400
+            ts_10d = now_ts - 10 * 86400
+
+            cfile = claude_dir / "s.jsonl"
+            c_rows = [
+                {
+                    "sessionId": "s",
+                    "timestamp": _iso(ts_2h),
+                    "message": {"id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 100, "output_tokens": 50}},
+                },
+                {
+                    "sessionId": "s",
+                    "timestamp": _iso(ts_2d),
+                    "message": {"id": "m2", "model": "claude-opus-5-5", "usage": {"input_tokens": 200, "output_tokens": 50}},
+                },
+                {
+                    "sessionId": "s",
+                    "timestamp": _iso(ts_10d),
+                    "message": {"id": "m3", "model": "claude-opus-5-5", "usage": {"input_tokens": 400, "output_tokens": 50}},
+                },
+            ]
+            cfile.write_text("\n".join(json.dumps(r) for r in c_rows), encoding="utf-8")
+
+            codex_file = codex_dir / "r.jsonl"
+            codex_file.write_text(
+                json.dumps(
+                    {
+                        "timestamp": _iso(ts_2h),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "rate_limits": {
+                                "plan_type": "plus",
+                                "primary": {"used_percent": 40.0, "window_minutes": 300, "resets_at": now_ts - 10},
+                                "secondary": {"used_percent": 55.0, "window_minutes": 10080, "resets_at": now_ts + 3600},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            db = UsageDB(base / "usage.db")
+            cfg = {
+                "roots": {
+                    "claude_projects": str(claude_dir),
+                    "codex_sessions": str(codex_dir),
+                    "antigravity_brains": [],
+                },
+                "extra_roots": [],
+            }
+
+            r1 = sync_all(db, cfg)
+            self.assertEqual(r1["files_parsed"], 2)
+
+            # Second sync with unchanged files should skip both
+            r2 = sync_all(db, cfg)
+            self.assertEqual(r2["files_parsed"], 0)
+
+            # Grow file -> should re-parse
+            with cfile.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n"
+                    + json.dumps(
+                        {
+                            "sessionId": "s",
+                            "timestamp": _iso(ts_2h + 60),
+                            "message": {"id": "m4", "model": "claude-opus-5-5", "usage": {"input_tokens": 30, "output_tokens": 20}},
+                        }
+                    )
+                )
+            r3 = sync_all(db, cfg)
+            self.assertEqual(r3["files_parsed"], 1)
+
+            d_5h = db.query_dashboard("5h", now_ts=now_ts)
+            self.assertEqual(d_5h["providers"]["claude_code"]["total_tokens"], 200)
+            self.assertTrue(d_5h["codex_rate_limits"]["primary_expired"])
+            self.assertFalse(d_5h["codex_rate_limits"]["secondary_expired"])
+
+            d_today = db.query_dashboard("today", now_ts=now_ts)
+            self.assertEqual(d_today["providers"]["claude_code"]["total_tokens"], 200)
+
+            d_7d = db.query_dashboard("7d", now_ts=now_ts)
+            self.assertEqual(d_7d["providers"]["claude_code"]["total_tokens"], 450)
+
+            d_all = db.query_dashboard("all", now_ts=now_ts)
+            self.assertEqual(d_all["providers"]["claude_code"]["total_tokens"], 900)
+
+    def test_dual_window_weighted_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db = UsageDB(base / "usage.db")
+            now_ts = 1_800_000_000
+            db.upsert_events(
+                [
+                    {
+                        "event_id": "e1",
+                        "provider": "claude_code",
+                        "session_id": "s1",
+                        "timestamp": now_ts - 3600,
+                        "model": "claude-opus-5-5",
+                        "input_tokens": 100,
+                        "cache_write_tokens": 200,
+                        "cache_read_tokens": 1000,
+                        "output_tokens": 50,
+                        "reasoning_tokens": 0,
+                        "total_tokens": 1350,
+                        "source_file": "x.jsonl",
+                    },
+                    {
+                        "event_id": "e2",
+                        "provider": "claude_code",
+                        "session_id": "s1",
+                        "timestamp": now_ts - 2 * 86400,
+                        "model": "claude-opus-5-5",
+                        "input_tokens": 100,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "reasoning_tokens": 0,
+                        "total_tokens": 200,
+                        "source_file": "x.jsonl",
+                    },
+                ]
+            )
+            db.upsert_rate_limit(
+                {
+                    "provider": "codex",
+                    "captured_at": now_ts - 60,
+                    "plan_type": "plus",
+                    "primary_used_pct": 22.0,
+                    "primary_window_min": 300,
+                    "primary_resets_at": now_ts - 5,
+                    "secondary_used_pct": 55.0,
+                    "secondary_window_min": 10080,
+                    "secondary_resets_at": now_ts + 7200,
+                    "credits_balance": "100",
+                    "credits_unlimited": False,
+                }
+            )
+            dual = db.query_dual_window_usage(now_ts=now_ts)
+            cl = dual["providers"]["claude_code"]
+            # e1 weighted = 100 + 1.25*200 + 0.1*1000 + 5*50 = 100 + 250 + 100 + 250 = 700
+            # e2 weighted = 100 + 5*100 = 600
+            self.assertAlmostEqual(cl["w_5h"], 700.0)
+            self.assertAlmostEqual(cl["w_7d"], 1300.0)
+            self.assertEqual(cl["oldest_5h_ts"], now_ts - 3600)
+            self.assertEqual(cl["oldest_7d_ts"], now_ts - 2 * 86400)
+            self.assertTrue(dual["codex_rate_limits"]["primary_expired"])
+            self.assertFalse(dual["codex_rate_limits"]["secondary_expired"])
+
+    def test_fixed_windows_daily_triggers_and_weekly_rollover(self) -> None:
+        from db import _resolve_fixed_window
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = UsageDB(Path(tmp) / "usage.db")
+            day_base = datetime.datetime(2026, 12, 12, 0, 0, 0)
+            t = lambda h, m=0: int((day_base + datetime.timedelta(hours=h, minutes=m)).timestamp())
+
+            # 1. Fixed 5h bucket replay: resets after 5h, next event starts a new bucket
+            evs = [t(1, 0), t(3, 0), t(7, 30)]
+            s, e = _resolve_fixed_window(evs, 5 * 3600, now_ts=t(6, 5))
+            self.assertIsNone(s)
+            self.assertIsNone(e)
+
+            s2, e2 = _resolve_fixed_window(evs, 5 * 3600, now_ts=t(9, 0))
+            self.assertEqual(s2, t(7, 30))
+            self.assertEqual(e2, t(12, 30))
+
+            # 2. Daily scheduled triggers (05:05, 10:15, 15:25) open buckets proactively
+            triggers = ["05:05", "10:15", "15:25"]
+            # Message at 12:00 falls inside the 10:15->15:15 bucket, then 15:25->20:25 opens next!
+            s_trig, e_trig = _resolve_fixed_window(
+                [t(12, 0)], 5 * 3600, now_ts=t(16, 0), daily_triggers=triggers
+            )
+            self.assertEqual(s_trig, t(15, 25))
+            self.assertEqual(e_trig, t(20, 25))
+
+            # After 20:25 passes with no evening messages, bucket is reset (None)
+            s_after, e_after = _resolve_fixed_window(
+                [t(12, 0)], 5 * 3600, now_ts=t(20, 30), daily_triggers=triggers
+            )
+            self.assertIsNone(s_after)
+            self.assertIsNone(e_after)
+
+            # 3. Fixed weekly schedule rolls forward cleanly 7d after anchor passes
+            anc_7d = t(20, 0)  # Dec 12 8 PM
+            s_w, e_w = _resolve_fixed_window(
+                [], 7 * 86400, now_ts=t(20, 5), anchor_end_ts=anc_7d, fixed_schedule=True
+            )
+            self.assertEqual(s_w, anc_7d)
+            self.assertEqual(e_w, anc_7d + 7 * 86400)
+
+            # 4. Anchored window excludes events from before (anchor - duration)
+            anc_5h = t(15, 0)
+            db.upsert_events(
+                [
+                    {
+                        "event_id": "old",
+                        "provider": "claude_code",
+                        "session_id": "s",
+                        "timestamp": t(9, 30),  # before 10:00 start
+                        "model": "claude",
+                        "input_tokens": 500,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "total_tokens": 500,
+                        "source_file": "a.jsonl",
+                    },
+                    {
+                        "event_id": "cur",
+                        "provider": "claude_code",
+                        "session_id": "s",
+                        "timestamp": t(11, 0),
+                        "model": "claude",
+                        "input_tokens": 200,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "total_tokens": 200,
+                        "source_file": "a.jsonl",
+                    },
+                ]
+            )
+            dual = db.query_dual_window_usage(
+                now_ts=t(12, 0),
+                reset_anchors={"claude_code": {"5h": anc_5h, "7d": None, "weekly_fixed": True}},
+            )
+            self.assertAlmostEqual(dual["providers"]["claude_code"]["w_5h"], 200.0)
+            self.assertEqual(dual["providers"]["claude_code"]["resets_5h_at"], anc_5h)
+
+
+if __name__ == "__main__":
+    unittest.main()
