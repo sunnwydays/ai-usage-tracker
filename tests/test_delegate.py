@@ -97,6 +97,13 @@ class TestDelegate(unittest.TestCase):
         self.assertEqual(m_gd, "gemini-4-neon-high")
         self.assertEqual(e_gd, "high")
 
+        with patch.dict(os.environ, {"DELEGATE_CLAUDE_MODEL": "sonnet", "DELEGATE_CLAUDE_EFFORT": "low"}):
+            self.assertEqual(resolve_worker_model_and_effort("claude"), ("sonnet", "low"))
+            self.assertEqual(
+                resolve_worker_model_and_effort("claude", model="opus", effort="high"),
+                ("opus", "high"),
+            )
+
     def test_choose_worker_by_usage_headroom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = UsageDB(Path(tmp) / "usage.db")
@@ -157,7 +164,9 @@ class TestDelegate(unittest.TestCase):
                 "reset_anchors": {},
             }
 
-            res = choose_worker(db, cfg, do_sync=False, codex_bin="codex.exe", agy_bin="agy.exe")
+            with patch.object(delegate, "find_claude_bin", return_value="claude.exe"):
+                res = choose_worker(db, cfg, do_sync=False, codex_bin="codex.exe", agy_bin="agy.exe")
+            self.assertEqual(res["binaries"]["claude"], "claude.exe")
             self.assertTrue(res["offload_recommended"])
             self.assertEqual(res["recommended_worker"], "codex")
 
@@ -332,6 +341,57 @@ class TestDelegate(unittest.TestCase):
         self.assertIn("--conversation", a_cmd)
         self.assertIn("conv-xyz", a_cmd)
         self.assertIn("C:\\imgs", a_cmd)
+
+    def test_claude_worker_resumes_queued_followup(self) -> None:
+        session_id = "11111111-2222-4333-8444-555555555555"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            agent_id = "claude-test"
+            handoff = root / "HANDOFF.md"
+            worker_script = root / "fake_claude.py"
+            worker_script.write_text(
+                "import json, os, sys\n"
+                "assert 'CLAUDECODE' not in os.environ\n"
+                "assert sys.argv[sys.argv.index('--permission-mode') + 1] == 'plan'\n"
+                f"session_id = {session_id!r}\n"
+                "prompt = sys.stdin.read()\n"
+                "if '--resume' in sys.argv:\n"
+                "    assert sys.argv[sys.argv.index('--resume') + 1] == session_id\n"
+                "    assert 'Run final check' in prompt\n"
+                "    result = 'Follow-up complete'\n"
+                "else:\n"
+                "    assert 'Initial review' in prompt\n"
+                "    result = 'Review complete'\n"
+                "print(json.dumps(dict(type='system', subtype='init', session_id=session_id)))\n"
+                "print(json.dumps(dict(type='result', result=result, session_id=session_id)))\n",
+                encoding="utf-8",
+            )
+            messages = inbox / "messages"
+            messages.mkdir(parents=True)
+            (messages / "queue.json").write_text(json.dumps({
+                "id": "queue", "agent_id": agent_id, "mode": "queue", "text": "Run final check",
+            }), encoding="utf-8")
+
+            build_command = delegate.build_claude_cmd
+
+            def fake_claude_cmd(**kwargs):
+                cmd = build_command(**kwargs)
+                return [cmd[0], str(worker_script), *cmd[1:]]
+
+            with (
+                patch.object(delegate, "build_claude_cmd", side_effect=fake_claude_cmd),
+                patch.dict(os.environ, {"CLAUDECODE": "1"}),
+            ):
+                result = run_delegated_task(
+                    worker="claude", binary=sys.executable, cwd_path=root, handoff_path=handoff,
+                    brief_path=root / ".last_brief.md", task="Initial review", mode="review",
+                    inbox_dir=inbox, agent_id=agent_id, native_hooks=False, poll_interval=0.05,
+                )
+
+            self.assertEqual(result["rc"], 0, result["output_text"])
+            self.assertEqual(result["passes"], 2)
+            self.assertEqual(result["output_text"], "Follow-up complete")
 
     def test_run_delegated_task_registers_and_handles_post_run_queue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

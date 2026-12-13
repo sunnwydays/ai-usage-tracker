@@ -1,4 +1,4 @@
-"""Usage-aware CLI task delegation router for Claude Code (home base -> Codex / Antigravity)."""
+"""Usage-aware CLI task router for Claude Code, Codex, and Antigravity."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from parsers import sync_all
 
 VALID_EFFORTS = ("low", "medium", "high")
 VALID_TIERS = ("standard", "deep")
+WORKERS = ("codex", "gemini", "claude")
 MAX_STEER_CONTINUATIONS = 5
 DEFAULT_STEER_POLL_INTERVAL = 0.5
 DEFAULT_BRAKE_GRACE_SEC = 15.0
@@ -267,6 +268,18 @@ def find_agy_bin() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
+def find_claude_bin() -> str | None:
+    """Locate Claude Code from CLAUDE_BIN, PATH, or the native installer directory."""
+    env_bin = os.environ.get("CLAUDE_BIN", "").strip()
+    if env_bin:
+        candidate = Path(os.path.expandvars(os.path.expanduser(env_bin))).resolve()
+        if candidate.is_file():
+            return str(candidate)
+    executable = "claude.exe" if os.name == "nt" else "claude"
+    candidate = _user_profile() / ".local" / "bin" / executable
+    return shutil.which("claude") or shutil.which(str(candidate))
+
+
 def _sanitize_project_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-")
     return cleaned or "default"
@@ -314,22 +327,13 @@ def resolve_worker_model_and_effort(
     """Resolve model ID and reasoning effort from args and .env defaults."""
     norm_tier = "deep" if tier == "deep" else "standard"
 
-    if worker == "codex":
-        env_effort = os.environ.get("DELEGATE_CODEX_EFFORT", "medium").strip().lower()
-        resolved_effort = (effort or env_effort or "medium").strip().lower()
-        if resolved_effort not in VALID_EFFORTS:
-            resolved_effort = "medium"
-
-        if model and model.strip():
-            resolved_model = model.strip()
-        elif norm_tier == "deep":
-            resolved_model = (os.environ.get("DELEGATE_CODEX_DEEP_MODEL") or "gpt-6.2-astra").strip()
-        else:
-            resolved_model = (os.environ.get("DELEGATE_CODEX_MODEL") or "gpt-6.2-sol").strip()
-        return resolved_model, resolved_effort
-
-    # Antigravity (Gemini)
-    env_effort = os.environ.get("DELEGATE_GEMINI_EFFORT", "medium").strip().lower()
+    standard, deep = {
+        "codex": ("gpt-6.2-sol", "gpt-6.2-astra"),
+        "gemini": ("gemini-4-hydrogen-medium", "gemini-4-neon-medium"),
+        "claude": ("sonnet", "opus"),
+    }[worker]
+    prefix = f"DELEGATE_{worker.upper()}"
+    env_effort = os.environ.get(f"{prefix}_EFFORT", "medium").strip().lower()
     resolved_effort = (effort or env_effort or "medium").strip().lower()
     if resolved_effort not in VALID_EFFORTS:
         resolved_effort = "medium"
@@ -337,12 +341,12 @@ def resolve_worker_model_and_effort(
     if model and model.strip():
         resolved_model = model.strip()
     elif norm_tier == "deep":
-        resolved_model = (os.environ.get("DELEGATE_GEMINI_DEEP_MODEL") or "gemini-4-neon-medium").strip()
+        resolved_model = (os.environ.get(f"{prefix}_DEEP_MODEL") or deep).strip()
     else:
-        resolved_model = (os.environ.get("DELEGATE_GEMINI_MODEL") or "gemini-4-hydrogen-medium").strip()
+        resolved_model = (os.environ.get(f"{prefix}_MODEL") or standard).strip()
 
     # Align Antigravity model suffix (-low/-medium/-high) when effort is explicitly selected
-    if effort:
+    if worker == "gemini" and effort:
         resolved_model = re.sub(r"-(low|medium|high)$", f"-{resolved_effort}", resolved_model)
 
     return resolved_model, resolved_effort
@@ -437,6 +441,7 @@ def choose_worker(
         "binaries": {
             "codex": resolved_codex,
             "gemini": resolved_agy,
+            "claude": find_claude_bin(),
         },
     }
 
@@ -557,6 +562,29 @@ def build_agy_cmd(
     return cmd
 
 
+def build_claude_cmd(
+    claude_bin: str,
+    cwd: Path,
+    plans_root: Path,
+    mode: str,
+    model: str,
+    effort: str,
+    session_id: str | None = None,
+    extra_dirs: list[str] | None = None,
+) -> list[str]:
+    """Build a Claude Code print-mode command that takes the prompt over stdin."""
+    cmd = [
+        claude_bin, "--print", "--verbose", "--output-format", "stream-json",
+        "--permission-mode", "acceptEdits" if mode == "write" else "plan",
+        "--model", model, "--effort", effort,
+    ]
+    if session_id:
+        cmd.extend(["--resume", session_id])
+    cmd.extend(["--add-dir", str(plans_root)])
+    cmd.extend(_dedup_dirs(extra_dirs, exclude=[str(cwd), str(plans_root)]))
+    return cmd
+
+
 def _compose_worker_prompt(
     task: str,
     cwd: str,
@@ -599,7 +627,9 @@ def _compose_worker_prompt(
             "lookups and delegate well-scoped parallel subtasks to subagents if supported by your runtime, "
             "keeping final integration and verification unified. Skip subagents for small 1-2 file edits.",
             "4. Verification: Only report commands and test results you actually ran after your final edit.",
-            f"5. Handoff & Output: Update `{handoff_path}` concisely (<= 40 lines) with Current State, "
+            "5. Output: Keep your final review summary under 15 lines."
+            if worker == "claude" and mode == "review"
+            else f"5. Handoff & Output: Update `{handoff_path}` concisely (<= 40 lines) with Current State, "
             "Last Worker Changes (files touched), Verification (command + result), and Next / Open. "
             "Keep your final stdout summary under 15 lines.",
             "",
@@ -645,6 +675,8 @@ def _format_steer_messages_for_prompt(messages: list[dict[str, Any]], worker: st
         if img:
             if worker == "codex":
                 line += f"\n  Attached image: {img} — inspect this image (attached / via view_image) before continuing."
+            elif worker == "claude":
+                line += f"\n  Attached image: {img}. Inspect it with the Read tool before continuing."
             else:
                 line += f"\n  Attached image: {img} — call read_file on this image before continuing."
         lines.append(line)
@@ -685,6 +717,9 @@ def _compose_followup_prompt(
     prev_output: str = "",
 ) -> str:
     formatted = _format_steer_messages_for_prompt(messages, worker)
+    handoff_update = f"update `{handoff_path}` (<= 40 lines), "
+    if worker == "claude" and mode == "review":
+        handoff_update = ""
     if resumed:
         header = (
             "PAUSED BY USER STEER — incorporate the user's update immediately and adjust your work:"
@@ -694,8 +729,7 @@ def _compose_followup_prompt(
         return (
             f"{header}\n\n"
             f"{formatted}\n\n"
-            f"Mode remains `{mode}`. Re-verify affected files/tests after your final edit, "
-            f"update `{handoff_path}` concisely (<= 40 lines), and keep your final summary under 15 lines."
+            f"Mode remains `{mode}`. Verify your results, {handoff_update}and keep your final summary under 15 lines."
         )
 
     lines = [
@@ -728,8 +762,7 @@ def _compose_followup_prompt(
             formatted,
             "",
             f"Instructions: Inspect `{handoff_path}` and current workspace changes first. "
-            f"Apply the updates above, verify after your final edit, update `{handoff_path}` (<= 40 lines), "
-            "and keep your final summary under 15 lines.",
+            f"Follow the instructions above, verify your results, {handoff_update}and keep your final summary under 15 lines.",
         ]
     )
     return "\n".join(lines)
@@ -753,6 +786,8 @@ def _run_worker_once(
     child_env = os.environ.copy()
     child_env["STEER_AGENT_ID"] = agent_id
     child_env["STEER_INBOX_DIR"] = str(inbox_dir)
+    if worker == "claude":
+        child_env.pop("CLAUDECODE", None)
 
     rc = 1
     timed_out = False
@@ -831,6 +866,29 @@ def _run_worker_once(
         if last_msg_path is not None and last_msg_path.exists():
             last_msg_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
 
+    session_id = None
+    if worker == "claude":
+        for line in stdout_text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                session_id = event.get("session_id")
+            elif event.get("type") == "result":
+                session_id = event.get("session_id") or session_id
+                last_msg_text = str(event.get("result") or "\n".join(event.get("errors") or []))
+                if event.get("is_error") and rc == 0:
+                    rc = 1
+    elif worker == "codex":
+        for blob in (stderr_text, stdout_text):
+            m = _CODEX_SESSION_RE.search(blob)
+            if m:
+                session_id = m.group(1)
+                break
+
     if timed_out:
         output_text = f"Worker '{worker}' timed out after {timeout}s."
         rc = 124
@@ -838,13 +896,6 @@ def _run_worker_once(
         output_text = last_msg_text
     else:
         output_text = stdout_text or stderr_text
-
-    session_id = None
-    for blob in (stderr_text, stdout_text):
-        m = _CODEX_SESSION_RE.search(blob)
-        if m:
-            session_id = m.group(1)
-            break
 
     return {
         "rc": rc,
@@ -968,23 +1019,35 @@ def run_delegated_task(
                         brake_grace_sec=brake_grace_sec,
                     )
             else:
-                brief_path.parent.mkdir(parents=True, exist_ok=True)
-                brief_path.write_text(current_prompt, encoding="utf-8")
-                cmd = build_agy_cmd(
-                    agy_bin=binary,
-                    brief_path=brief_path,
-                    mode=mode,
-                    model=resolved_model or None,
-                    effort=resolved_effort,
-                    agent_id=resolved_agent_id,
-                    conversation_id=conversation_id if try_resume else None,
-                    extra_dirs=pending_extra_dirs or None,
-                )
+                if worker == "claude":
+                    cmd = build_claude_cmd(
+                        claude_bin=binary,
+                        cwd=cwd_path,
+                        plans_root=handoff_path.parent,
+                        mode=mode,
+                        model=resolved_model or resolve_worker_model_and_effort(worker, tier=tier)[0],
+                        effort=resolved_effort,
+                        session_id=session_id if try_resume else None,
+                        extra_dirs=pending_extra_dirs or None,
+                    )
+                else:
+                    brief_path.parent.mkdir(parents=True, exist_ok=True)
+                    brief_path.write_text(current_prompt, encoding="utf-8")
+                    cmd = build_agy_cmd(
+                        agy_bin=binary,
+                        brief_path=brief_path,
+                        mode=mode,
+                        model=resolved_model or None,
+                        effort=resolved_effort,
+                        agent_id=resolved_agent_id,
+                        conversation_id=conversation_id if try_resume else None,
+                        extra_dirs=pending_extra_dirs or None,
+                    )
                 res = _run_worker_once(
                     worker=worker,
                     cmd=cmd,
                     cwd_path=cwd_path,
-                    prompt=None,
+                    prompt=current_prompt if worker == "claude" else None,
                     last_msg_path=None,
                     timeout=timeout,
                     inbox_dir=resolved_inbox,
@@ -999,7 +1062,9 @@ def run_delegated_task(
             output_text = res["output_text"]
 
             record = _read_json_safe(agent_file) or {}
-            if record.get("session_id"):
+            if worker == "claude":
+                session_id = res["session_id"]
+            elif record.get("session_id"):
                 session_id = str(record["session_id"])
             elif res.get("session_id"):
                 session_id = str(res["session_id"])
@@ -1039,7 +1104,7 @@ def run_delegated_task(
                 _bump_agent_continuations(agent_file, continuations)
                 msgs = res["braked_messages"]
                 pending_images, pending_extra_dirs = _collect_images_and_dirs(msgs)
-                can_resume = bool(session_id if worker == "codex" else conversation_id)
+                can_resume = bool(conversation_id if worker == "gemini" else session_id)
                 try_resume = can_resume
                 pending_retry_messages = msgs if can_resume else None
                 pending_retry_braked = True
@@ -1070,7 +1135,7 @@ def run_delegated_task(
             continuations += 1
             _bump_agent_continuations(agent_file, continuations)
             pending_images, pending_extra_dirs = _collect_images_and_dirs(followups)
-            can_resume = bool(session_id if worker == "codex" else conversation_id)
+            can_resume = bool(conversation_id if worker == "gemini" else session_id)
             try_resume = can_resume
             pending_retry_messages = followups if can_resume else None
             pending_retry_braked = False
@@ -1104,15 +1169,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
     proj_name = args.project or Path.cwd().name
     paths = ensure_project_plans(proj_name)
 
-    codex_std, codex_eff = resolve_worker_model_and_effort("codex", tier="standard")
-    codex_deep, _ = resolve_worker_model_and_effort("codex", tier="deep")
-    gem_std, gem_eff = resolve_worker_model_and_effort("gemini", tier="standard")
-    gem_deep, _ = resolve_worker_model_and_effort("gemini", tier="deep")
-
-    defaults = {
-        "codex": {"standard": codex_std, "deep": codex_deep, "effort": codex_eff},
-        "gemini": {"standard": gem_std, "deep": gem_deep, "effort": gem_eff},
-    }
+    defaults = {}
+    for worker in WORKERS:
+        standard, effort = resolve_worker_model_and_effort(worker, tier="standard")
+        deep, _ = resolve_worker_model_and_effort(worker, tier="deep")
+        defaults[worker] = {"standard": standard, "deep": deep, "effort": effort}
 
     payload = {
         "project": _sanitize_project_name(proj_name),
@@ -1136,10 +1197,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"  {p['label']:<22} 5h: {p['rem_5h']:5.1f}% left  |  7d: {p['rem_7d']:5.1f}% left")
     print(f"  Offload from Claude:   {'YES' if res['offload_recommended'] else 'No (Claude healthy)'}")
     print(f"  Recommended worker:    {res['recommended_worker'] or 'NONE FOUND'}")
-    print(f"  Codex defaults:        std={codex_std} | deep={codex_deep} | effort={codex_eff}")
-    print(f"  Gemini defaults:       std={gem_std} | deep={gem_deep} | effort={gem_eff}")
+    for worker, models in defaults.items():
+        print(
+            f"  {worker.title() + ' defaults:':<22} "
+            f"std={models['standard']} | deep={models['deep']} | effort={models['effort']}"
+        )
     print(f"  Advisor split:         {res['advice']['split_line']}")
-    print(f"  Binaries:              codex={bool(res['binaries']['codex'])}, agy={bool(res['binaries']['gemini'])}")
+    binaries = res["binaries"]
+    print(
+        f"  Binaries:              codex={bool(binaries['codex'])}, agy={bool(binaries['gemini'])}, "
+        f"claude={bool(binaries['claude'])}"
+    )
     print(f"  Handoff file:          {paths['handoff']}")
     return 0
 
@@ -1170,11 +1238,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if not worker:
             print("No worker binary (codex.exe or agy.exe) found on this system.", file=sys.stderr)
             return 2
-        binaries = decision["binaries"]
+        binary = decision["binaries"][worker]
     else:
-        binaries = {"codex": find_codex_bin(), "gemini": find_agy_bin()}
-
-    binary = binaries.get(worker)
+        find_binary = {"codex": find_codex_bin, "gemini": find_agy_bin, "claude": find_claude_bin}
+        binary = find_binary[worker]()
     if not binary:
         print(f"Requested worker '{worker}' binary not found.", file=sys.stderr)
         return 2
@@ -1220,7 +1287,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Usage-aware task router for Claude Code")
+    parser = argparse.ArgumentParser(description="Usage-aware task router for Claude Code, Codex, and Antigravity")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Show live usage headroom & recommended worker")
@@ -1232,11 +1299,14 @@ def main(argv: list[str] | None = None) -> int:
     p_handoff.add_argument("--project", required=True, help="Project name under AI_PLANS_ROOT")
     p_handoff.add_argument("--init", action="store_true", help="Initialize if missing")
 
-    p_run = sub.add_parser("run", help="Run a delegated task via codex or gemini (agy)")
+    p_run = sub.add_parser("run", help="Run a delegated task via Codex, Gemini (agy), or Claude Code")
     p_run.add_argument("--cwd", required=True, help="Target repository/working directory")
     p_run.add_argument("--task", required=True, help="Task brief for the worker")
-    p_run.add_argument("--worker", choices=["auto", "codex", "gemini"], default="auto")
-    p_run.add_argument("--tier", choices=list(VALID_TIERS), default="standard", help="Model tier: standard (Sol/Hydrogen) or deep (Astra/Neon)")
+    p_run.add_argument(
+        "--worker", choices=("auto", *WORKERS), default="auto",
+        help="auto selects Codex or Gemini for offloading from Claude",
+    )
+    p_run.add_argument("--tier", choices=list(VALID_TIERS), default="standard", help="Model tier: standard or deep")
     p_run.add_argument("--effort", choices=list(VALID_EFFORTS), default=None, help="Reasoning effort override (low|medium|high)")
     p_run.add_argument("--model", default=None, help="Optional explicit model override")
     p_run.add_argument("--plan", default=None, help="Optional plan file path")
