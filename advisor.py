@@ -182,6 +182,8 @@ def compute_daily_tank(
             "pace_pct": 0.0,
             "status": "on_pace",
             "status_text": "0% · on pace",
+            "compact": True,
+            "pct_text": "0%",
         }
 
     w_src = weights if weights is not None else _DEFAULT_DAILY_TANK_WEIGHTS
@@ -229,21 +231,31 @@ def compute_daily_tank(
         overall_tank_pct += norm_w * pool_tank_pct
 
     bar_pct = max(0.0, min(100.0, overall_tank_pct))
+    compact = overall_tank_pct <= 0.5
+    rounded_pct = int(round(overall_tank_pct))
+    if rounded_pct == 0:
+        rounded_pct = 0
+
     if overall_tank_pct > 105.0:
         status = "surplus"
-        status_text = f"{overall_tank_pct:.0f}% · spend more"
+        pct_text = f"{rounded_pct}% left"
+        status_text = f"{rounded_pct}% · spend more"
     elif overall_tank_pct > 35.0:
         status = "healthy"
-        status_text = f"{overall_tank_pct:.0f}% left"
+        pct_text = f"{rounded_pct}% left"
+        status_text = f"{rounded_pct}% left"
     elif overall_tank_pct > 0.5:
         status = "low"
-        status_text = f"{overall_tank_pct:.0f}% left"
+        pct_text = f"{rounded_pct}% left"
+        status_text = f"{rounded_pct}% left"
     elif overall_tank_pct > -10.0:
         status = "on_pace"
-        status_text = "0% · on pace"
+        pct_text = f"{rounded_pct}%"
+        status_text = f"{rounded_pct}% · on pace"
     else:
         status = "slow_down"
-        status_text = "0% · slow down"
+        pct_text = f"{rounded_pct}%"
+        status_text = f"{rounded_pct}% · slow down"
 
     return {
         "tank_pct": overall_tank_pct,
@@ -252,4 +264,6 @@ def compute_daily_tank(
         "pace_pct": overall_elapsed_pct,
         "status": status,
         "status_text": status_text,
+        "compact": compact,
+        "pct_text": pct_text,
     }

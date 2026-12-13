@@ -560,24 +560,31 @@ class TestParsersAndDB(unittest.TestCase):
         self.assertAlmostEqual(t1["bar_pct"], 100.0, places=3)
         self.assertEqual(t1["status"], "healthy")
         self.assertEqual(t1["status_text"], "100% left")
+        self.assertIs(t1["compact"], False)
+        self.assertEqual(t1["pct_text"], "100% left")
 
         # 2. Half of Day 3 spent -> 50% tank left
         t2 = compute_daily_tank(make_pools(450.0 / 7.0, 5.0), now_ts=now)
         self.assertAlmostEqual(t2["tank_pct"], 50.0, places=3)
         self.assertEqual(t2["status"], "healthy")
+        self.assertIs(t2["compact"], False)
 
-        # 3. Full Day 3 target spent -> 0% on pace
+        # 3. Full Day 3 target spent -> 0% on pace (compact)
         t3 = compute_daily_tank(make_pools(400.0 / 7.0, 5.0), now_ts=now)
         self.assertAlmostEqual(t3["tank_pct"], 0.0, places=3)
         self.assertEqual(t3["status"], "on_pace")
         self.assertEqual(t3["status_text"], "0% · on pace")
+        self.assertIs(t3["compact"], True)
+        self.assertEqual(t3["pct_text"], "0%")
 
-        # 4. Day 2 overspend (5.8 days left, 50% remaining = 50% used) -> -150% tank
+        # 4. Day 2 overspend (5.8 days left, 50% remaining = 50% used) -> -150% tank (compact)
         t4 = compute_daily_tank(make_pools(50.0, 5.8), now_ts=now)
         self.assertAlmostEqual(t4["tank_pct"], -150.0, places=2)
         self.assertEqual(t4["bar_pct"], 0.0)
         self.assertEqual(t4["status"], "slow_down")
-        self.assertEqual(t4["status_text"], "0% · slow down")
+        self.assertEqual(t4["status_text"], "-150% · slow down")
+        self.assertIs(t4["compact"], True)
+        self.assertEqual(t4["pct_text"], "-150%")
 
         # 5. Under-spending / surplus (Day 3, 90% remaining) -> surplus
         t5 = compute_daily_tank(make_pools(90.0, 5.0), now_ts=now)
@@ -585,6 +592,18 @@ class TestParsersAndDB(unittest.TestCase):
         self.assertEqual(t5["bar_pct"], 100.0)
         self.assertEqual(t5["status"], "surplus")
         self.assertIn("spend more", t5["status_text"])
+        self.assertIs(t5["compact"], False)
+
+        # 5b. Slightly negative on-pace (~-4%) and tiny negative rounding to 0% (no "-0%")
+        t5b = compute_daily_tank(make_pools((400.0 / 7.0) - (4.0 / 7.0), 5.0), now_ts=now)
+        self.assertIs(t5b["compact"], True)
+        self.assertEqual(t5b["status"], "on_pace")
+        self.assertEqual(t5b["pct_text"], "-4%")
+
+        t5c = compute_daily_tank(make_pools((400.0 / 7.0) - (0.1 / 7.0), 5.0), now_ts=now)
+        self.assertIs(t5c["compact"], True)
+        self.assertEqual(t5c["status"], "on_pace")
+        self.assertEqual(t5c["pct_text"], "0%")
 
         # 6. Staggered pools with antigravity_partner weight=0 normalizes remaining 3
         staggered = {
