@@ -113,6 +113,7 @@ DEFAULT_RESET_ANCHORS: dict[str, dict[str, Any]] = {
 DEFAULT_CONFIG: dict[str, Any] = {
     "refresh_seconds": 300,
     "always_on_top": True,
+    "overlay_mode": True,
     "show_advisor": False,
     "collapsed": False,
     "notify_sound": True,
@@ -179,6 +180,8 @@ def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
 
     if cfg.get("default_window") not in {"5h", "today", "7d", "all"}:
         cfg["default_window"] = "5h"
+
+    cfg["overlay_mode"] = bool(cfg.get("overlay_mode", True))
 
     extra_env = os.environ.get("AI_TRACKER_EXTRA_ROOTS", "").strip()
     if extra_env:

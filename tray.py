@@ -57,6 +57,7 @@ CMD_OPEN_DATA = 1005
 CMD_QUIT = 1006
 CMD_ADVISOR = 1007
 CMD_SOUND = 1008
+CMD_OVERLAY_MODE = 1009
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -243,6 +244,8 @@ class Win32TrayIcon:
         is_advisor_cb: Callable[[], bool] | None = None,
         on_toggle_sound: Callable[[], None] | None = None,
         is_sound_cb: Callable[[], bool] | None = None,
+        on_toggle_overlay_mode: Callable[[], None] | None = None,
+        is_overlay_mode_cb: Callable[[], bool] | None = None,
         icon_path: Path = ICON_PATH,
     ) -> None:
         self.on_toggle = on_toggle
@@ -258,6 +261,8 @@ class Win32TrayIcon:
         self.is_advisor_cb = is_advisor_cb
         self.on_toggle_sound = on_toggle_sound
         self.is_sound_cb = is_sound_cb
+        self.on_toggle_overlay_mode = on_toggle_overlay_mode
+        self.is_overlay_mode_cb = is_overlay_mode_cb
         self.icon_path = Path(icon_path)
 
         self._hwnd: wintypes.HWND | None = None
@@ -334,7 +339,8 @@ class Win32TrayIcon:
         if not hmenu:
             return
         try:
-            vis_label = "Hide Overlay" if self.is_visible_cb() else "Show Overlay"
+            noun = "Overlay" if (self.is_overlay_mode_cb is None or self.is_overlay_mode_cb()) else "Window"
+            vis_label = f"Hide {noun}" if self.is_visible_cb() else f"Show {noun}"
             user32.AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE, vis_label)
             user32.AppendMenuW(hmenu, MF_STRING, CMD_REFRESH, "Refresh Now")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -346,6 +352,10 @@ class Win32TrayIcon:
             if self.on_toggle_sound is not None and self.is_sound_cb is not None:
                 snd_flags = MF_STRING | (MF_CHECKED if self.is_sound_cb() else 0)
                 user32.AppendMenuW(hmenu, snd_flags, CMD_SOUND, "Completion Sound")
+
+            if self.on_toggle_overlay_mode is not None and self.is_overlay_mode_cb is not None:
+                ov_flags = MF_STRING | (MF_CHECKED if self.is_overlay_mode_cb() else 0)
+                user32.AppendMenuW(hmenu, ov_flags, CMD_OVERLAY_MODE, "Overlay Mode")
 
             top_flags = MF_STRING | (MF_CHECKED if self.is_topmost_cb() else 0)
             user32.AppendMenuW(hmenu, top_flags, CMD_TOPMOST, "Always on Top")
@@ -379,6 +389,8 @@ class Win32TrayIcon:
                 self.on_toggle_advisor()
             elif cmd == CMD_SOUND and self.on_toggle_sound is not None:
                 self.on_toggle_sound()
+            elif cmd == CMD_OVERLAY_MODE and self.on_toggle_overlay_mode is not None:
+                self.on_toggle_overlay_mode()
             elif cmd == CMD_TOPMOST:
                 self.on_toggle_topmost()
             elif cmd == CMD_STARTUP:

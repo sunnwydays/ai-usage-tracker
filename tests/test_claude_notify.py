@@ -1376,6 +1376,170 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     del app
                     gc.collect()
 
+    def test_overlay_mode_normal_window_toggle_and_virtual_desktop_binding(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.assertTrue(DEFAULT_CONFIG["overlay_mode"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "claude-status"
+            status_dir.mkdir(parents=True)
+            db = UsageDB(root / "usage.db")
+            dismissed_path = root / "dismissed.json"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["roots"] = {
+                "claude_projects": str(root / "empty_claude"),
+                "codex_sessions": str(root / "empty_codex"),
+                "antigravity_brains": [],
+                "gemini_cli_tmp": str(root / "empty_gem"),
+            }
+
+            with (
+                patch.object(overlay_mod, "Win32TrayIcon", _DummyTray),
+                patch.object(overlay_mod, "save_config", lambda _c: None),
+                patch.object(overlay_mod, "play_notification_sound", return_value=True),
+                patch.object(overlay_mod, "sync_all", return_value={"errors": [], "synced_at": int(time.time())}),
+                patch.object(overlay_mod.UsageOverlayApp, "trigger_sync", lambda _self: None),
+                patch.object(overlay_mod, "get_foreground_window_info", return_value=None),
+            ):
+                app = overlay_mod.UsageOverlayApp(
+                    db=db,
+                    cfg=cfg,
+                    start_minimized=True,
+                    claude_status_dir=status_dir,
+                    dismissed_path=dismissed_path,
+                )
+                try:
+                    app.root.attributes("-alpha", 0.0)
+                    app.show_overlay()
+                    app.root.attributes("-alpha", 0.0)
+                    app.root.update()
+
+                    self.assertTrue(bool(app.root.overrideredirect()))
+                    self.assertTrue(app.overlay_mode_var.get())
+                    self.assertTrue(cfg["always_on_top"])
+
+                    # Switch off overlay mode -> normal decorated window bound to one virtual desktop
+                    app.overlay_mode_var.set(False)
+                    app._on_overlay_mode_checkbox()
+                    app.root.attributes("-alpha", 0.0)
+                    app.root.update()
+
+                    self.assertFalse(cfg["overlay_mode"])
+                    self.assertFalse(cfg["always_on_top"])
+                    self.assertFalse(bool(app.root.overrideredirect()))
+                    self.assertFalse(bool(app.root.attributes("-topmost")))
+
+                    hwnd = overlay_mod.get_top_level_hwnd(app.root)
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+                    ex_style = user32.GetWindowLongW(wintypes.HWND(hwnd), -20)
+                    ws_ex_toolwindow = 0x00000080
+                    self.assertEqual(ex_style & ws_ex_toolwindow, 0)
+
+                    # Verify IVirtualDesktopManager assigns a non-zero desktop GUID
+                    ole32 = ctypes.OleDLL("ole32")
+                    ole32.CoInitialize(None)
+
+                    class _GUID(ctypes.Structure):
+                        _fields_ = [
+                            ("Data1", ctypes.c_ulong),
+                            ("Data2", ctypes.c_ushort),
+                            ("Data3", ctypes.c_ushort),
+                            ("Data4", ctypes.c_ubyte * 8),
+                        ]
+
+                    clsid_vdm = _GUID(
+                        0xAA509086,
+                        0x5CA9,
+                        0x4C25,
+                        (ctypes.c_ubyte * 8)(0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A),
+                    )
+                    iid_vdm = _GUID(
+                        0xA5CD92FF,
+                        0x29BE,
+                        0x454C,
+                        (ctypes.c_ubyte * 8)(0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B),
+                    )
+                    p_vdm = ctypes.c_void_p()
+                    ole32.CoCreateInstance(
+                        ctypes.byref(clsid_vdm),
+                        None,
+                        1,
+                        ctypes.byref(iid_vdm),
+                        ctypes.byref(p_vdm),
+                    )
+                    vtable = ctypes.cast(
+                        ctypes.cast(p_vdm, ctypes.POINTER(ctypes.c_void_p))[0],
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    get_window_desktop_id = ctypes.WINFUNCTYPE(
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        wintypes.HWND,
+                        ctypes.POINTER(_GUID),
+                    )(vtable[4])
+                    desktop_guid = _GUID()
+                    hr = get_window_desktop_id(p_vdm, wintypes.HWND(hwnd), ctypes.byref(desktop_guid))
+                    self.assertEqual(hr, 0)
+                    self.assertTrue(
+                        desktop_guid.Data1 != 0 or desktop_guid.Data2 != 0 or any(desktop_guid.Data4)
+                    )
+
+                    # Manual topmost toggle works in normal mode without re-enabling overlay mode
+                    app.toggle_topmost()
+                    self.assertTrue(cfg["always_on_top"])
+                    self.assertFalse(cfg["overlay_mode"])
+                    self.assertTrue(bool(app.root.attributes("-topmost")))
+
+                    # Switch back to overlay mode
+                    app.overlay_mode_var.set(True)
+                    app._on_overlay_mode_checkbox()
+                    app.root.attributes("-alpha", 0.0)
+                    app.root.update()
+                    self.assertTrue(cfg["overlay_mode"])
+                    self.assertTrue(cfg["always_on_top"])
+                    self.assertTrue(bool(app.root.overrideredirect()))
+                finally:
+                    app.quit_app()
+                    del app
+                    gc.collect()
+
+            # Starting directly in normal window mode
+            cfg_normal = copy.deepcopy(cfg)
+            cfg_normal["overlay_mode"] = False
+            cfg_normal["always_on_top"] = False
+            with (
+                patch.object(overlay_mod, "Win32TrayIcon", _DummyTray),
+                patch.object(overlay_mod, "save_config", lambda _c: None),
+                patch.object(overlay_mod, "play_notification_sound", return_value=True),
+                patch.object(overlay_mod, "sync_all", return_value={"errors": [], "synced_at": int(time.time())}),
+                patch.object(overlay_mod.UsageOverlayApp, "trigger_sync", lambda _self: None),
+                patch.object(overlay_mod, "get_foreground_window_info", return_value=None),
+            ):
+                app2 = overlay_mod.UsageOverlayApp(
+                    db=db,
+                    cfg=cfg_normal,
+                    start_minimized=True,
+                    claude_status_dir=status_dir,
+                    dismissed_path=dismissed_path,
+                )
+                try:
+                    self.assertFalse(bool(app2.root.overrideredirect()))
+                    self.assertFalse(app2.overlay_mode_var.get())
+                    app2.root.attributes("-alpha", 0.0)
+                    app2.show_overlay()
+                    app2.root.attributes("-alpha", 0.0)
+                    app2.root.update()
+                    self.assertTrue(app2._is_window_shown())
+                    app2.hide_overlay()
+                    self.assertFalse(app2._visible)
+                    self.assertFalse(app2._quitting)
+                finally:
+                    app2.quit_app()
+                    del app2
+                    gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

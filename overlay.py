@@ -37,13 +37,14 @@ from config import (
     DATA_DIR,
     DEFAULT_DAILY_TANK_WEIGHTS,
     DEFAULT_LIMITS,
+    ICON_PATH,
     is_startup_enabled,
     save_config,
     set_startup_enabled,
 )
 from db import UsageDB
 from parsers import sync_all
-from tray import Win32TrayIcon
+from tray import Win32TrayIcon, ensure_tray_icon_file
 
 # Theme palette
 BG_OUTER = "#262C38"
@@ -74,8 +75,15 @@ FONT_FAMILY = "Segoe UI"
 WINDOW_WIDTH = 360
 
 SPI_GETWORKAREA = 0x0030
+GA_ROOT = 2
+DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
+DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
+DWMWA_CAPTION_COLOR = 35
+DWMWA_TEXT_COLOR = 36
 DWMWCP_ROUND = 2
+CAPTION_COLOR_BGR = 0x0017110F
+TEXT_COLOR_BGR = 0x00F9F5F1
 
 PROVIDER_CARDS = (
     ("claude_code", "Claude Code", ACCENT_CLAUDE, False),
@@ -144,6 +152,21 @@ def get_work_area() -> tuple[int, int, int, int]:
     return 0, 0, 1920, 1040
 
 
+def get_top_level_hwnd(root: tk.Misc) -> int:
+    """Return the outer Win32 top-level window handle for a Tk root widget."""
+    inner = int(root.winfo_id())
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        top = user32.GetAncestor(wintypes.HWND(inner), GA_ROOT)
+        if top:
+            return int(top)
+    except Exception:
+        pass
+    return inner
+
+
 def apply_rounded_corners(hwnd: int) -> None:
     """Apply Windows 11 rounded corners when supported."""
     try:
@@ -152,6 +175,32 @@ def apply_rounded_corners(hwnd: int) -> None:
         dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
         pref = ctypes.c_int(DWMWCP_ROUND)
         dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
+
+
+def apply_window_chrome(hwnd: int, overlay_mode: bool) -> None:
+    """Apply Windows 11 rounded corners and dark native title-bar colors when decorated."""
+    apply_rounded_corners(hwnd)
+    if overlay_mode:
+        return
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi")
+        dwmapi.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        dark = ctypes.c_int(1)
+        hr = dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark))
+        if hr != 0:
+            dwmapi.DwmSetWindowAttribute(
+                wintypes.HWND(hwnd),
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                ctypes.byref(dark),
+                ctypes.sizeof(dark),
+            )
+        caption = ctypes.c_uint32(CAPTION_COLOR_BGR)
+        dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), DWMWA_CAPTION_COLOR, ctypes.byref(caption), ctypes.sizeof(caption))
+        text_col = ctypes.c_uint32(TEXT_COLOR_BGR)
+        dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), DWMWA_TEXT_COLOR, ctypes.byref(text_col), ctypes.sizeof(text_col))
     except Exception:
         pass
 
@@ -170,13 +219,21 @@ class UsageOverlayApp:
         self.db = db
         self.cfg = cfg
         self.start_minimized = start_minimized
+        self._overlay_mode = bool(cfg.get("overlay_mode", True))
+        self._suppress_configure_save = False
+        self._configure_save_after_id: str | None = None
 
         self.root = tk.Tk()
         self.root.title("AI Usage Tracker")
-        self.root.overrideredirect(True)
+        if start_minimized:
+            self.root.withdraw()
+        self.root.overrideredirect(self._overlay_mode)
+        self.root.resizable(False, False)
         self.root.configure(bg=BG_OUTER)
+        self._apply_window_icon()
         self.root.attributes("-topmost", bool(cfg.get("always_on_top", True)))
         self.root.attributes("-alpha", float(cfg.get("opacity", 0.95)))
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_overlay)
 
         self._visible = not start_minimized
         self._collapsed = bool(cfg.get("collapsed", False))
@@ -209,13 +266,14 @@ class UsageOverlayApp:
         self._build_ui()
         self._position_window()
 
-        self.root.bind("<Escape>", lambda _e: self.hide_overlay())
+        self.root.bind("<Escape>", lambda _e: self.hide_overlay() if self._overlay_mode else None)
+        self.root.bind("<Configure>", self._on_root_configure)
 
         if start_minimized:
             self.root.withdraw()
         else:
             self.root.update_idletasks()
-            apply_rounded_corners(self.root.winfo_id())
+            self._apply_native_chrome()
 
         self._start_tray()
         self.refresh_view()
@@ -630,6 +688,26 @@ class UsageOverlayApp:
         )
         focus_cb.pack(side="left")
 
+        # Overlay mode row
+        ov_row = tk.Frame(pad, bg=BG_CARD)
+        ov_row.pack(fill="x", pady=(4, 0))
+        self.overlay_mode_var = tk.BooleanVar(value=bool(self.cfg.get("overlay_mode", True)))
+        ov_cb = tk.Checkbutton(
+            ov_row,
+            text="Overlay mode (all desktops)",
+            variable=self.overlay_mode_var,
+            command=self._on_overlay_mode_checkbox,
+            font=(FONT_FAMILY, 8),
+            fg=FG_TEXT,
+            bg=BG_CARD,
+            selectcolor=BG_BAR_TRACK,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            bd=0,
+            highlightthickness=0,
+        )
+        ov_cb.pack(side="left")
+
         # Startup & Snap row
         act_row = tk.Frame(pad, bg=BG_CARD)
         act_row.pack(fill="x", pady=(4, 0))
@@ -686,6 +764,80 @@ class UsageOverlayApp:
             self._last_fg_key = self._build_fg_key(get_foreground_window_info())
         else:
             self._last_fg_key = None
+
+    def _apply_window_icon(self) -> None:
+        try:
+            ensure_tray_icon_file(ICON_PATH)
+            self.root.iconbitmap(default=str(ICON_PATH))
+        except Exception:
+            pass
+
+    def _apply_native_chrome(self) -> None:
+        try:
+            apply_window_chrome(get_top_level_hwnd(self.root), self._overlay_mode)
+        except Exception:
+            pass
+
+    def _is_window_shown(self) -> bool:
+        if not self._visible:
+            return False
+        try:
+            return self.root.state() == "normal"
+        except tk.TclError:
+            return self._visible
+
+    def _on_overlay_mode_checkbox(self) -> None:
+        self.set_overlay_mode(bool(self.overlay_mode_var.get()))
+
+    def toggle_overlay_mode(self) -> None:
+        self.set_overlay_mode(not self._overlay_mode)
+
+    def set_overlay_mode(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.cfg["overlay_mode"] = enabled
+        self.cfg["always_on_top"] = enabled
+        if hasattr(self, "overlay_mode_var") and self.overlay_mode_var is not None:
+            self.overlay_mode_var.set(enabled)
+        self._apply_window_mode(enabled, preserve_pos=True)
+        self._update_topmost_btn_style()
+        save_config(self.cfg)
+
+    def _apply_window_mode(self, overlay_mode: bool, *, preserve_pos: bool = True) -> None:
+        self._overlay_mode = bool(overlay_mode)
+        was_visible = self._visible
+        was_shown = self._is_window_shown()
+        cur_pos: tuple[int, int] | None = None
+        if preserve_pos and was_shown:
+            try:
+                self.root.update_idletasks()
+                cur_pos = (self.root.winfo_x(), self.root.winfo_y())
+            except tk.TclError:
+                cur_pos = None
+
+        self._suppress_configure_save = True
+        try:
+            if was_visible:
+                self.root.withdraw()
+            self.root.overrideredirect(self._overlay_mode)
+            self.root.resizable(False, False)
+            if not self._overlay_mode:
+                self._apply_window_icon()
+            self.root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
+            self.root.attributes("-alpha", float(self.cfg.get("opacity", 0.95)))
+            if was_visible:
+                self.root.deiconify()
+                self.root.update_idletasks()
+                if cur_pos is not None:
+                    w = self._compute_window_width()
+                    h = self.root.winfo_reqheight()
+                    self.root.geometry(f"{w}x{h}+{cur_pos[0]}+{cur_pos[1]}")
+                else:
+                    self._position_window()
+                self._apply_native_chrome()
+                self.root.lift()
+                self.root.focus_force()
+        finally:
+            self._suppress_configure_save = False
 
     def toggle_sound(self) -> None:
         new_val = not bool(self.cfg.get("notify_sound", True))
@@ -1275,35 +1427,98 @@ class UsageOverlayApp:
         self.trigger_sync()
         self._schedule_auto_sync()
 
+    def _window_frame_chrome_pad(self) -> tuple[int, int]:
+        if self._overlay_mode:
+            return 0, 0
+        try:
+            rx = self.root.winfo_rootx()
+            wx = self.root.winfo_x()
+            ry = self.root.winfo_rooty()
+            wy = self.root.winfo_y()
+            left_pad = max(0, rx - wx)
+            top_pad = max(0, ry - wy)
+            if top_pad > 0 or left_pad > 0:
+                return left_pad * 2, top_pad + left_pad
+        except tk.TclError:
+            pass
+        factor = self._dpi_factor()
+        return int(round(16 * factor)), int(round(40 * factor))
+
     def _position_window(self) -> None:
-        self.root.update_idletasks()
-        w = self._compute_window_width()
-        h = self.root.winfo_reqheight()
-        pos = self.cfg.get("window_pos")
-        if isinstance(pos, list) and len(pos) == 2:
-            x, y = int(pos[0]), int(pos[1])
-            left, top, right, bottom = get_work_area()
-            x = max(left, min(x, right - w))
-            y = max(top, min(y, bottom - h))
-        else:
-            _, _, right, bottom = get_work_area()
-            x = right - w - 12
-            y = bottom - h - 12
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._suppress_configure_save = True
+        try:
+            self.root.update_idletasks()
+            w = self._compute_window_width()
+            h = self.root.winfo_reqheight()
+            pad_w, pad_h = self._window_frame_chrome_pad()
+            pos = self.cfg.get("window_pos")
+            if isinstance(pos, list) and len(pos) == 2:
+                x, y = int(pos[0]), int(pos[1])
+                left, top, right, bottom = get_work_area()
+                x = max(left, min(x, right - w - pad_w))
+                y = max(top, min(y, bottom - h - pad_h))
+            else:
+                _, _, right, bottom = get_work_area()
+                x = right - w - pad_w - 12
+                y = bottom - h - pad_h - 12
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        finally:
+            self._suppress_configure_save = False
 
     def _reposition_if_docked(self) -> None:
-        self.root.update_idletasks()
-        w = self._compute_window_width()
-        h = self.root.winfo_reqheight()
-        if self.cfg.get("window_pos") is None:
-            _, _, right, bottom = get_work_area()
-            x = right - w - 12
-            y = bottom - h - 12
-            self.root.geometry(f"{w}x{h}+{x}+{y}")
-        else:
-            x = self.root.winfo_x()
-            y = self.root.winfo_y()
-            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        if not self._is_window_shown():
+            return
+        self._suppress_configure_save = True
+        try:
+            self.root.update_idletasks()
+            w = self._compute_window_width()
+            h = self.root.winfo_reqheight()
+            if self.cfg.get("window_pos") is None:
+                _, _, right, bottom = get_work_area()
+                pad_w, pad_h = self._window_frame_chrome_pad()
+                x = right - w - pad_w - 12
+                y = bottom - h - pad_h - 12
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+            elif not self._overlay_mode:
+                self.root.geometry(f"{w}x{h}")
+            else:
+                x = self.root.winfo_x()
+                y = self.root.winfo_y()
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+        finally:
+            self._suppress_configure_save = False
+
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if (
+            self._overlay_mode
+            or event.widget is not self.root
+            or self._suppress_configure_save
+            or not self._is_window_shown()
+            or self._drag_origin is not None
+            or self._quitting
+        ):
+            return
+        if self._configure_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._configure_save_after_id)
+            except tk.TclError:
+                pass
+        try:
+            self._configure_save_after_id = self.root.after(350, self._flush_window_pos)
+        except tk.TclError:
+            self._configure_save_after_id = None
+
+    def _flush_window_pos(self) -> None:
+        self._configure_save_after_id = None
+        if self._overlay_mode or self._quitting or not self._is_window_shown():
+            return
+        try:
+            pos = [self.root.winfo_x(), self.root.winfo_y()]
+        except tk.TclError:
+            return
+        if self.cfg.get("window_pos") != pos:
+            self.cfg["window_pos"] = pos
+            save_config(self.cfg)
 
     def _snap_to_corner(self, _event: Any = None) -> None:
         self.cfg["window_pos"] = None
@@ -1327,11 +1542,16 @@ class UsageOverlayApp:
             self._drag_origin = None
 
     def show_overlay(self) -> None:
+        try:
+            was_iconic = self.root.state() == "iconic"
+        except tk.TclError:
+            was_iconic = False
         self._visible = True
         self.root.deiconify()
-        self._position_window()
+        if not (was_iconic and not self._overlay_mode):
+            self._position_window()
         self.refresh_view()
-        apply_rounded_corners(self.root.winfo_id())
+        self._apply_native_chrome()
         self.root.lift()
         self.root.focus_force()
 
@@ -1340,7 +1560,7 @@ class UsageOverlayApp:
         self.root.withdraw()
 
     def toggle_overlay(self) -> None:
-        if self._visible:
+        if self._is_window_shown():
             self.hide_overlay()
         else:
             self.show_overlay()
@@ -1395,6 +1615,8 @@ class UsageOverlayApp:
             self.startup_var.set(is_startup_enabled())
             if hasattr(self, "auto_dismiss_focus_var"):
                 self.auto_dismiss_focus_var.set(bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
+            if hasattr(self, "overlay_mode_var") and self.overlay_mode_var is not None:
+                self.overlay_mode_var.set(bool(self.cfg.get("overlay_mode", True)))
             self.cal_hint_lbl.configure(text="")
             self.settings_frame.pack(fill="x", padx=12, pady=(0, 10))
             self.btn_settings.configure(fg=ACCENT_AG_GEMINI)
@@ -1421,13 +1643,15 @@ class UsageOverlayApp:
             on_toggle_startup=lambda: self.root.after(0, self.toggle_startup),
             on_open_data=lambda: self.root.after(0, self.open_data_folder),
             on_quit=lambda: self.root.after(0, self.quit_app),
-            is_visible_cb=lambda: self._visible,
+            is_visible_cb=self._is_window_shown,
             is_topmost_cb=lambda: bool(self.cfg.get("always_on_top", True)),
             is_startup_cb=is_startup_enabled,
             on_toggle_advisor=lambda: self.root.after(0, self.toggle_advisor),
             is_advisor_cb=lambda: self._advisor_open,
             on_toggle_sound=lambda: self.root.after(0, self.toggle_sound),
             is_sound_cb=lambda: bool(self.cfg.get("notify_sound", True)),
+            on_toggle_overlay_mode=lambda: self.root.after(0, self.toggle_overlay_mode),
+            is_overlay_mode_cb=lambda: self._overlay_mode,
         )
         self.tray.start()
 
@@ -1435,7 +1659,7 @@ class UsageOverlayApp:
         if self._quitting:
             return
         self._quitting = True
-        for job_id in (self._status_poll_after_id, self._auto_sync_after_id):
+        for job_id in (self._status_poll_after_id, self._auto_sync_after_id, self._configure_save_after_id):
             if job_id is not None:
                 try:
                     self.root.after_cancel(job_id)
@@ -1446,7 +1670,7 @@ class UsageOverlayApp:
             self.tray.stop()
         if hasattr(self, "_cal_vars"):
             self._cal_vars.clear()
-        for attr in ("opacity_var", "startup_var", "sound_var", "auto_dismiss_focus_var"):
+        for attr in ("opacity_var", "startup_var", "sound_var", "auto_dismiss_focus_var", "overlay_mode_var"):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         self.root.quit()

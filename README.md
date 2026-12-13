@@ -70,11 +70,11 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
   - `✦` — Toggle the **Usage Advisor** card.
   - `↻` — Sync logs immediately.
   - `📌` — Toggle Always on Top.
-  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Auto-dismiss on window focus**, **Start with Windows**, and **Snap Corner**.
+  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Auto-dismiss on window focus**, **Overlay mode (all desktops)** (uncheck to switch to a normal single-virtual-desktop window with taskbar icon and Alt+Tab), **Start with Windows**, and **Snap Corner**.
   - `▾` / `▴` — Collapse / expand down to just the 44px header bar (plus a compact alert strip when notifications are active).
-  - `✕` — Hide to taskbar tray (`Esc` also hides; left-click tray icon toggles back).
+  - `✕` — Hide to taskbar tray (`Esc` also hides in overlay mode; left-click tray icon toggles back).
 - **Move / Snap:** Drag the header bar anywhere; double-click the header (or click **Snap Corner** in `⚙`) to dock above the bottom-right taskbar.
-- **Right-Click Tray Menu:** Show/Hide Overlay, Refresh Now, Show Usage Advisor, Completion Sound, Always on Top, Start with Windows, Open Data Folder, Quit.
+- **Right-Click Tray Menu:** Show/Hide Overlay (or Window), Refresh Now, Show Usage Advisor, Completion Sound, Overlay Mode, Always on Top, Start with Windows, Open Data Folder, Quit.
 - **Start with Windows:** Toggle in `⚙` or the tray menu to manage `AIUsageTracker.vbs` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\` (starts minimized via `--minimized`).
 
 ## General Programmer Router (`delegate.py`)
