@@ -56,6 +56,7 @@ CMD_STARTUP = 1004
 CMD_OPEN_DATA = 1005
 CMD_QUIT = 1006
 CMD_ADVISOR = 1007
+CMD_SOUND = 1008
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -240,6 +241,8 @@ class Win32TrayIcon:
         is_startup_cb: Callable[[], bool],
         on_toggle_advisor: Callable[[], None] | None = None,
         is_advisor_cb: Callable[[], bool] | None = None,
+        on_toggle_sound: Callable[[], None] | None = None,
+        is_sound_cb: Callable[[], bool] | None = None,
         icon_path: Path = ICON_PATH,
     ) -> None:
         self.on_toggle = on_toggle
@@ -253,6 +256,8 @@ class Win32TrayIcon:
         self.is_startup_cb = is_startup_cb
         self.on_toggle_advisor = on_toggle_advisor
         self.is_advisor_cb = is_advisor_cb
+        self.on_toggle_sound = on_toggle_sound
+        self.is_sound_cb = is_sound_cb
         self.icon_path = Path(icon_path)
 
         self._hwnd: wintypes.HWND | None = None
@@ -338,6 +343,10 @@ class Win32TrayIcon:
                 adv_flags = MF_STRING | (MF_CHECKED if self.is_advisor_cb() else 0)
                 user32.AppendMenuW(hmenu, adv_flags, CMD_ADVISOR, "Show Usage Advisor")
 
+            if self.on_toggle_sound is not None and self.is_sound_cb is not None:
+                snd_flags = MF_STRING | (MF_CHECKED if self.is_sound_cb() else 0)
+                user32.AppendMenuW(hmenu, snd_flags, CMD_SOUND, "Completion Sound")
+
             top_flags = MF_STRING | (MF_CHECKED if self.is_topmost_cb() else 0)
             user32.AppendMenuW(hmenu, top_flags, CMD_TOPMOST, "Always on Top")
 
@@ -368,6 +377,8 @@ class Win32TrayIcon:
                 self.on_refresh()
             elif cmd == CMD_ADVISOR and self.on_toggle_advisor is not None:
                 self.on_toggle_advisor()
+            elif cmd == CMD_SOUND and self.on_toggle_sound is not None:
+                self.on_toggle_sound()
             elif cmd == CMD_TOPMOST:
                 self.on_toggle_topmost()
             elif cmd == CMD_STARTUP:

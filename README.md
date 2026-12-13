@@ -2,7 +2,7 @@
 
 A lightweight, zero-pip-install Windows 10/11 toolkit with two parts:
 
-1. **Taskbar Usage Overlay (`main.py` / `overlay.py` / `tray.py` / `advisor.py`):** Shows an aggregated **Today's Tank** daily budget countdown, weekly pace tick marks, and **5-hour / 7-day % remaining** across **Claude Code**, **Codex**, **Antigravity (Gemini)**, and **Antigravity (Partner)** with DPI-aware sizing and a toggleable usage-only advisor (`✦`).
+1. **Taskbar Usage Overlay (`main.py` / `overlay.py` / `tray.py` / `advisor.py` / `claude_status.py`):** Shows a compact **Today's Tank** daily budget strip, weekly pace tick marks, **5-hour / 7-day % remaining** across **Claude Code**, **Codex**, **Antigravity (Gemini)**, and **Antigravity (Partner)**, plus live **Done / Needs Input** completion alerts and Windows chimes with DPI-aware sizing and a toggleable usage-only advisor (`✦`).
 2. **General Programmer Router (`delegate.py` + `skills/delegate/SKILL.md`):** Lets **Claude Code** (your main home base) check live headroom and offload coding or review tasks to **Codex** (`codex.exe`) or **Antigravity** (`agy.exe`), while keeping shared plans and handoffs in one central folder configured via `.env`.
 
 Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) and `Pillow` for tray icon generation.
@@ -39,7 +39,7 @@ Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`)
 | **Antigravity (Gemini & Partner)** | `%USERPROFILE%\.gemini\antigravity\brain\*\...\transcript.jsonl` and `antigravity-ide\brain\*\...\transcript.jsonl` | Deduplicates steps across both folders by `(conversation_id, step_index)` and splits `gemini-*` models into **Antigravity (Gemini)** vs `claude-*` / `gpt-*` models into **Antigravity (Partner)**. |
 
 ### 2. Today's Tank, Fuel-Gauge Bars, Calibration & Reset Windows
-- **Today's Tank (Aggregated Daily Budget):** Top summary banner blending all four staggered 7-day pools via `daily_tank_weights` in `data/config.json` (default `30%` Claude Code, `30%` Codex, `30%` Antigravity Gemini, `10%` Antigravity Partner). Displays a 10-segment daily allowance gauge counting down as you spend today, overall weighted `Week % used · % pace`, and a status pill (`SPEND MORE`, `ON TRACK`, `LOW TODAY`, `DONE TODAY`, or `SLOW DOWN`).
+- **Today's Tank (Aggregated Daily Budget):** Compact single-row summary strip blending all four staggered 7-day pools via `daily_tank_weights` in `data/config.json` (default `30%` Claude Code, `30%` Codex, `30%` Antigravity Gemini, `10%` Antigravity Partner). Displays today's remaining daily allowance percentage (`100% left`, `0%`, or `-N%` when overspent) alongside `Wk % used / % pace`.
 - **% Remaining Bars & Weekly Pace Tick Marks:** A full colored bar (`100%`) means full quota available, turning amber at `<= 35%` remaining and red at `<= 15%` remaining. Each `7d` bar includes a vertical pace tick mark showing how much of that provider's 7-day window remains—bars extending past the tick have surplus room to spend, while bars shorter than the tick are burning faster than time is passing.
 - **Live vs Estimated / Calibrated:**
   - **Codex:** Uses exact server-reported `used_percent` and `resets_at` from Codex rollout logs, automatically resetting to `100%` once `resets_at` passes.
@@ -50,6 +50,20 @@ Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`)
   - **Daily scheduled 5h triggers:** Optional `daily_5h_triggers` (e.g., `["05:05", "10:15", "15:25"]` for Claude Code) open scheduled 5-hour buckets automatically; otherwise a new 5-hour bucket starts on your first message after the previous bucket expires.
 - **Usage Advisor (`✦`):** Local, zero-token, usage-only helper showing **Use first** and **Split** based on remaining 5h/7d headroom, weekly reset pace, and your preference for Claude Code when healthy (`>= 25%` 7d and `>= 20%` 5h).
 
+### 3. Live Completion Alerts, Chimes & Focus Auto-Dismissal (`claude_status.py`)
+The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-status\` every 600ms via `root.after` to show live turn completion across all four cards:
+- **Multi-Provider Coverage & Distinct Subtle Chimes:**
+  - **Claude Code:** `Windows Notify Messaging.wav`
+  - **Codex (VS Code & CLI):** `Windows Notify Calendar.wav`
+  - **Antigravity (Standalone App & VS Code Extension):** `Windows Notify Email.wav`
+  - **Needs Input / Permission (any provider):** `Windows Notify System Generic.wav`
+- **HUD Indicators:** Shows `✓ DONE`, `! INPUT`, or `● Working` pills on each provider card, emerald/amber card stripe and outer HUD border highlights, clickable per-tab rows (tagged `(App)` or `(VS Code)` for Antigravity), and a unified alert strip when the overlay is collapsed (`▾`).
+- **Auto-Clear & Focus Dismissal:**
+  - Clears immediately when you submit a follow-up prompt in that tab/chat.
+  - Auto-expires after **30 minutes** (`notify_ttl_minutes: 30` in `data/config.json`).
+  - **Window focus auto-dismissal:** Switching to `Antigravity.exe` clears Antigravity App alerts; switching to a VS Code window clears only alerts whose project or parent folder matches that window's open workspace folder (opening a different folder leaves unrelated alerts visible, with an away-from-desk idle guard).
+- **Zero Double-Play & Subagent Filtering:** `_overlay.json` coordinates sound playback so the overlay plays chimes via `winsound` while running and hooks (`~/.claude/hooks/claude-notify.mjs`, wired in `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json`) fall back to a hidden PowerShell player only when the overlay is closed. Headless/delegated runs (`claude -p`, `codex exec`, `STEER_AGENT_ID`, `[steer:...]`) and Antigravity subagents (`conversation_summaries.db`) are filtered out automatically.
+
 ## Overlay Controls
 
 - **Pin on Windows 11 Taskbar:** Click the `^` overflow chevron near the clock and drag the dark 3-bar icon directly onto the taskbar for one-click toggling.
@@ -57,11 +71,11 @@ Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`)
   - `✦` — Toggle the **Usage Advisor** card.
   - `↻` — Sync logs immediately.
   - `📌` — Toggle Always on Top.
-  - `⚙` — Open **Calibrate**, Opacity slider, **Start with Windows**, and **Snap Corner**.
-  - `▾` / `▴` — Collapse / expand down to just the 44px header bar.
+  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Start with Windows**, and **Snap Corner**.
+  - `▾` / `▴` — Collapse / expand down to just the 44px header bar (plus a compact alert strip when notifications are active).
   - `✕` — Hide to taskbar tray (`Esc` also hides; left-click tray icon toggles back).
 - **Move / Snap:** Drag the header bar anywhere; double-click the header (or click **Snap Corner** in `⚙`) to dock above the bottom-right taskbar.
-- **Right-Click Tray Menu:** Show/Hide Overlay, Refresh Now, Show Usage Advisor, Always on Top, Start with Windows, Open Data Folder, Quit.
+- **Right-Click Tray Menu:** Show/Hide Overlay, Refresh Now, Show Usage Advisor, Completion Sound, Always on Top, Start with Windows, Open Data Folder, Quit.
 - **Start with Windows:** Toggle in `⚙` or the tray menu to manage `AIUsageTracker.vbs` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\` (starts minimized via `--minimized`).
 
 ## General Programmer Router (`delegate.py`)
@@ -81,6 +95,9 @@ Every `delegate.py run` call wraps your task in a structured prompt (`_compose_w
 3. Keep edits minimal and idiomatic (or stay strictly read-only in `--mode review` with `file:line` findings).
 4. Parallelize read-only lookups and use subagents on `deep` or multi-file tasks when supported, skipping subagents for 1–2 file edits.
 5. Run relevant tests/checks before reporting and update `HANDOFF.md` (`<= 40` lines) while keeping stdout under 15 lines.
+
+### Background Runs & Live Steering (Steer Inbox)
+Background `delegate.py run` calls automatically register in the shared Steer Inbox (`%USERPROFILE%\.claude\steer-inbox\`) alongside Claude Code subagents, letting you send live **steer**, **--brake**, **--queue**, or **--image** updates to running Codex or Antigravity workers mid-task via `steer-inbox.mjs`.
 
 ### Direct CLI Usage
 
@@ -131,7 +148,8 @@ powershell -ExecutionPolicy Bypass -File .\install_task_scheduler.ps1
 ai-usage-tracker/
 ├── .env.example                  # Portable environment variable template
 ├── main.py                       # Single-instance entrypoint & --sync / --summary CLI
-├── overlay.py                    # Frameless dark Tkinter HUD overlay, collapse & calibration
+├── overlay.py                    # Frameless dark Tkinter HUD overlay, alerts & calibration
+├── claude_status.py              # Multi-provider status reader, chimes & focus matching
 ├── advisor.py                    # Local usage-only spending advisor & Today's Tank math
 ├── delegate.py                   # Usage-aware CLI router (Claude Code -> Codex / Antigravity)
 ├── tray.py                       # 64-bit Win32 system tray icon & popup menu
@@ -146,5 +164,6 @@ ai-usage-tracker/
 ├── docs/screenshots/             # README screenshots
 └── tests/
     ├── test_parsers_and_db.py    # Parser, fixed-window, and advisor unit tests
-    └── test_delegate.py          # Router, .env, model/effort, and prompt unit tests
+    ├── test_delegate.py          # Router, .env, model/effort, and prompt unit tests
+    └── test_claude_notify.py     # Lifecycle hook, chime, TTL, and focus-dismiss tests
 ```

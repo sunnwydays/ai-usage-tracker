@@ -7,12 +7,29 @@ import ctypes
 from ctypes import wintypes
 import datetime
 import os
+from pathlib import Path
 import threading
 import time
 import tkinter as tk
 from typing import Any
 
 from advisor import compute_advice, compute_daily_tank
+from claude_status import (
+    PROVIDER_ORDER,
+    default_status_dir,
+    extract_vscode_workspace_name,
+    find_alerts_dismissed_by_focus,
+    fmt_alert_age,
+    get_foreground_window_info,
+    get_last_input_epoch_ms,
+    load_dismissed,
+    play_notification_sound,
+    read_claude_sessions,
+    save_dismissed,
+    summarize_claude_alerts,
+    summarize_provider_alerts,
+    write_overlay_presence,
+)
 from config import (
     DATA_DIR,
     DEFAULT_DAILY_TANK_WEIGHTS,
@@ -30,12 +47,13 @@ BG_OUTER = "#262C38"
 BG_MAIN = "#0F1117"
 BG_CARD = "#161A22"
 BG_TANK = "#121826"
-BG_TANK_TRACK = "#1E293B"
 BORDER_TANK_DEFAULT = "#263347"
 FG_TANK_KICKER = "#7D8FA8"
 BG_PILL = "#1E2430"
 BG_PILL_ACTIVE = "#2B3344"
 BG_BAR_TRACK = "#232936"
+BG_DONE_PILL = "#132E25"
+BG_INPUT_PILL = "#332612"
 
 FG_TEXT = "#F1F5F9"
 FG_MUTED = "#8B95A7"
@@ -138,7 +156,14 @@ def apply_rounded_corners(hwnd: int) -> None:
 class UsageOverlayApp:
     """Taskbar-toggled dark HUD overlay showing 5h & 7d usage percentages."""
 
-    def __init__(self, db: UsageDB, cfg: dict[str, Any], start_minimized: bool = False) -> None:
+    def __init__(
+        self,
+        db: UsageDB,
+        cfg: dict[str, Any],
+        start_minimized: bool = False,
+        claude_status_dir: Path | None = None,
+        dismissed_path: Path | None = None,
+    ) -> None:
         self.db = db
         self.cfg = cfg
         self.start_minimized = start_minimized
@@ -160,10 +185,23 @@ class UsageOverlayApp:
         self._drag_origin: tuple[int, int] | None = None
         self._quitting = False
 
+        self._claude_status_dir = Path(claude_status_dir) if claude_status_dir is not None else default_status_dir()
+        self._dismissed_path = Path(dismissed_path) if dismissed_path is not None else (DATA_DIR / "claude_dismissed.json")
+        self._claude_dismissed: dict[str, int] = load_dismissed(self._dismissed_path)
+        self._seen_claude_sound_ts: dict[str, int] = {}
+        self._claude_summary: dict[str, Any] = summarize_claude_alerts([], {})
+        self._provider_summaries: dict[str, dict[str, Any]] = {
+            k: summarize_claude_alerts([], {}) for k in PROVIDER_ORDER
+        }
+        self._last_claude_render_sig: Any = None
+        self._last_fg_key: tuple[int, str, str] | None = None
+        self._status_poll_after_id: str | None = None
+        self._auto_sync_after_id: str | None = None
+        self._base_tray_tip: str = ""
+
         self.tray: Win32TrayIcon | None = None
         self._cards: dict[str, dict[str, Any]] = {}
         self._bar_state: dict[tk.Canvas, tuple[float, str, float | None]] = {}
-        self._tank_gauge_state: tuple[float, str] = (100.0, ACCENT_CODEX)
 
         self._build_ui()
         self._position_window()
@@ -178,6 +216,9 @@ class UsageOverlayApp:
 
         self._start_tray()
         self.refresh_view()
+        write_overlay_presence(os.getpid(), bool(self.cfg.get("notify_sound", True)), self._claude_status_dir)
+        self._poll_claude_status(initial=True)
+        self._schedule_claude_status_poll()
         self.trigger_sync()
         self._schedule_auto_sync()
 
@@ -210,12 +251,40 @@ class UsageOverlayApp:
         self._update_topmost_btn_style()
         self._update_advisor_btn_style()
         self._update_collapse_btn_style()
+        if hasattr(self, "collapsed_alert_bar"):
+            self._last_claude_render_sig = None
+            self._render_claude_status()
 
         for widget in (self.header, left_hdr, self.status_dot, self.title_lbl):
             widget.bind("<ButtonPress-1>", self._on_drag_start)
             widget.bind("<B1-Motion>", self._on_drag_move)
             widget.bind("<ButtonRelease-1>", self._on_drag_end)
             widget.bind("<Double-Button-1>", self._snap_to_corner)
+
+        # Collapsed Claude Code alert strip (packed below header only when collapsed with active alerts)
+        self.collapsed_alert_bar = tk.Frame(self.container, bg=BG_DONE_PILL, cursor="hand2")
+        self.collapsed_alert_lbl = tk.Label(
+            self.collapsed_alert_bar,
+            text="",
+            font=(FONT_FAMILY, 8, "bold"),
+            fg=ACCENT_CODEX,
+            bg=BG_DONE_PILL,
+            anchor="w",
+        )
+        self.collapsed_alert_lbl.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=4)
+        self.collapsed_alert_close = tk.Label(
+            self.collapsed_alert_bar,
+            text="✕",
+            font=(FONT_FAMILY, 8, "bold"),
+            fg=FG_MUTED,
+            bg=BG_DONE_PILL,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        self.collapsed_alert_close.pack(side="right")
+        for w in (self.collapsed_alert_bar, self.collapsed_alert_lbl, self.collapsed_alert_close):
+            w.bind("<Button-1>", lambda _e: self._dismiss_all_claude_alerts())
 
         # Collapsible body wrapping today's tank, cards, advisor, and settings
         self.body_frame = tk.Frame(self.container, bg=BG_MAIN)
@@ -229,7 +298,23 @@ class UsageOverlayApp:
         self.cards_frame.pack(fill="x", padx=12, pady=(0, 3))
 
         for key, title, accent, _is_live in PROVIDER_CARDS:
-            self._cards[key] = self._build_percent_card(self.cards_frame, title, accent)
+            card = self._build_percent_card(self.cards_frame, title, accent)
+            pill = tk.Label(
+                card["top_row"],
+                text="",
+                font=(FONT_FAMILY, 7, "bold"),
+                fg=ACCENT_CODEX,
+                bg=BG_DONE_PILL,
+                padx=7,
+                pady=1,
+            )
+            pill.bind("<Button-1>", lambda _e, k=key: self._on_provider_pill_click(k))
+            card["status_pill"] = pill
+            card["alerts_frame"] = tk.Frame(card["body"], bg=BG_CARD)
+            self._cards[key] = card
+
+        self.claude_status_pill = self._cards["claude_code"]["status_pill"]
+        self.claude_alerts_frame = self._cards["claude_code"]["alerts_frame"]
 
         # Collapsible Usage Advisor card (toggled by ✦)
         self.advisor_frame = tk.Frame(self.body_frame, bg=BG_CARD)
@@ -352,21 +437,11 @@ class UsageOverlayApp:
         inner = tk.Frame(self.tank_border, bg=BG_TANK)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        pad = tk.Frame(inner, bg=BG_TANK)
-        pad.pack(fill="both", expand=True, padx=10, pady=8)
+        row = tk.Frame(inner, bg=BG_TANK)
+        row.pack(fill="x", padx=10, pady=5)
 
-        meta_row = tk.Frame(pad, bg=BG_TANK)
-        meta_row.pack(fill="x")
-
-        tk.Label(
-            meta_row,
-            text="TODAY'S TANK",
-            font=(FONT_FAMILY, 7, "bold"),
-            fg=FG_TANK_KICKER,
-            bg=BG_TANK,
-        ).pack(side="left")
         self.tank_week_lbl = tk.Label(
-            meta_row,
+            row,
             text="—",
             font=(FONT_FAMILY, 7),
             fg=FG_TANK_KICKER,
@@ -374,39 +449,22 @@ class UsageOverlayApp:
         )
         self.tank_week_lbl.pack(side="right")
 
-        hero_row = tk.Frame(pad, bg=BG_TANK)
-        hero_row.pack(fill="x", pady=(3, 0))
-
-        self.tank_hero_lbl = tk.Label(
-            hero_row,
-            text="100% left",
-            font=(FONT_FAMILY, 12, "bold"),
-            fg=FG_TEXT,
-            bg=BG_TANK,
-        )
-        self.tank_hero_lbl.pack(side="left")
-
-        self.tank_pill_lbl = tk.Label(
-            hero_row,
-            text="ON TRACK",
+        tk.Label(
+            row,
+            text="TODAY'S TANK",
             font=(FONT_FAMILY, 7, "bold"),
-            fg=ACCENT_CODEX,
-            bg="#132B24",
-            padx=7,
-            pady=2,
-        )
-        self.tank_pill_lbl.pack(side="right")
-
-        self.tank_bar = tk.Canvas(
-            pad,
-            width=int(round(200 * self._dpi_factor())),
-            height=7,
+            fg=FG_TANK_KICKER,
             bg=BG_TANK,
-            highlightthickness=0,
-            bd=0,
+        ).pack(side="left")
+
+        self.tank_val_lbl = tk.Label(
+            row,
+            text="100% left",
+            font=(FONT_FAMILY, 9, "bold"),
+            fg=ACCENT_CODEX,
+            bg=BG_TANK,
         )
-        self.tank_bar.pack(fill="x", pady=(7, 0))
-        self.tank_bar.bind("<Configure>", lambda _e: self._redraw_tank_gauge())
+        self.tank_val_lbl.pack(side="left", padx=(7, 0))
 
         tk.Frame(parent, bg="#1F2636", height=1).pack(fill="x", padx=16, pady=(0, 7))
 
@@ -430,6 +488,9 @@ class UsageOverlayApp:
 
         return {
             "outer": outer,
+            "stripe": stripe,
+            "body": body,
+            "top_row": top_row,
             "bar_5h": bar_5h,
             "val_5h": val_5h,
             "bar_7d": bar_7d,
@@ -520,6 +581,30 @@ class UsageOverlayApp:
         )
         op_scale.pack(side="right")
 
+        # Completion sound row
+        snd_row = tk.Frame(pad, bg=BG_CARD)
+        snd_row.pack(fill="x", pady=(4, 0))
+        self.sound_var = tk.BooleanVar(value=bool(self.cfg.get("notify_sound", True)))
+        snd_cb = tk.Checkbutton(
+            snd_row,
+            text="Completion sound",
+            variable=self.sound_var,
+            command=self._on_sound_checkbox,
+            font=(FONT_FAMILY, 8),
+            fg=FG_TEXT,
+            bg=BG_CARD,
+            selectcolor=BG_BAR_TRACK,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            bd=0,
+            highlightthickness=0,
+        )
+        snd_cb.pack(side="left")
+
+        test_snd_btn = tk.Label(snd_row, text="Test", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
+        test_snd_btn.pack(side="right")
+        test_snd_btn.bind("<Button-1>", lambda _e: play_notification_sound("done"))
+
         # Startup & Snap row
         act_row = tk.Frame(pad, bg=BG_CARD)
         act_row.pack(fill="x", pady=(4, 0))
@@ -552,6 +637,19 @@ class UsageOverlayApp:
 
     def _on_startup_checkbox(self) -> None:
         set_startup_enabled(bool(self.startup_var.get()))
+
+    def _on_sound_checkbox(self) -> None:
+        self.cfg["notify_sound"] = bool(self.sound_var.get())
+        save_config(self.cfg)
+        write_overlay_presence(os.getpid(), bool(self.cfg["notify_sound"]), self._claude_status_dir)
+
+    def toggle_sound(self) -> None:
+        new_val = not bool(self.cfg.get("notify_sound", True))
+        self.cfg["notify_sound"] = new_val
+        if hasattr(self, "sound_var"):
+            self.sound_var.set(new_val)
+        save_config(self.cfg)
+        write_overlay_presence(os.getpid(), new_val, self._claude_status_dir)
 
     def _apply_calibration(self) -> None:
         data = self.db.query_dual_window_usage(reset_anchors=self.cfg.get("reset_anchors"))
@@ -617,25 +715,6 @@ class UsageOverlayApp:
         save_config(self.cfg)
         self.cal_hint_lbl.configure(text="Reset to default estimates", fg=FG_MUTED)
         self.refresh_view()
-
-    def _redraw_tank_gauge(self) -> None:
-        bar_pct, color = self._tank_gauge_state
-        w = self.tank_bar.winfo_width()
-        h = self.tank_bar.winfo_height()
-        if w <= 1 or h <= 1:
-            return
-        self.tank_bar.delete("all")
-        seg_count = 10
-        gap = 3
-        seg_w = (w - gap * (seg_count - 1)) / seg_count
-        for i in range(seg_count):
-            x0 = int(round(i * (seg_w + gap)))
-            x1 = w if i == seg_count - 1 else int(round(x0 + seg_w))
-            self.tank_bar.create_rectangle(x0, 0, x1, h, fill=BG_TANK_TRACK, outline="")
-            frac = max(0.0, min(1.0, (bar_pct - i * 10.0) / 10.0))
-            if frac > 0.0:
-                fill_x1 = max(x0 + 1, int(round(x0 + (x1 - x0) * frac)))
-                self.tank_bar.create_rectangle(x0, 0, fill_x1, h, fill=color, outline="")
 
     def _redraw_canvas(self, canvas: tk.Canvas) -> None:
         state = self._bar_state.get(canvas)
@@ -784,23 +863,19 @@ class UsageOverlayApp:
             weights=self.cfg.get("daily_tank_weights") or DEFAULT_DAILY_TANK_WEIGHTS,
         )
         tank_styles = {
-            "surplus": (ACCENT_ADVISOR, "SPEND MORE", "#13293D", "#1E3A54", FG_TEXT),
-            "healthy": (ACCENT_CODEX, "ON TRACK", "#132B24", "#233544", FG_TEXT),
-            "low": (ACCENT_WARN, "LOW TODAY", "#2D2514", "#3E321B", FG_TEXT),
-            "on_pace": (ACCENT_CODEX, "DONE TODAY", "#132B24", "#233544", "#CBD5E1"),
-            "slow_down": (ACCENT_DANGER, "SLOW DOWN", "#31191E", "#4A232A", "#FCA5A5"),
+            "surplus": (ACCENT_ADVISOR, "#1E3A54"),
+            "healthy": (ACCENT_CODEX, "#233544"),
+            "low": (ACCENT_WARN, "#3E321B"),
+            "on_pace": (ACCENT_CODEX, "#233544"),
+            "slow_down": (ACCENT_DANGER, "#4A232A"),
         }
-        color, pill_text, pill_bg, border_color, hero_fg = tank_styles.get(
+        val_color, border_color = tank_styles.get(
             tank["status"],
-            (ACCENT_CODEX, "ON TRACK", "#132B24", "#233544", FG_TEXT),
+            (ACCENT_CODEX, "#233544"),
         )
-        hero_text = f"{tank['tank_pct']:.0f}% left" if tank["tank_pct"] > 0.5 else "0% left"
         self.tank_border.configure(bg=border_color)
-        self.tank_week_lbl.configure(text=f"Week {tank['used_pct']:.0f}% used · {tank['pace_pct']:.0f}% pace")
-        self.tank_hero_lbl.configure(text=hero_text, fg=hero_fg)
-        self.tank_pill_lbl.configure(text=pill_text, fg=color, bg=pill_bg)
-        self._tank_gauge_state = (tank["bar_pct"], color)
-        self._redraw_tank_gauge()
+        self.tank_val_lbl.configure(text=tank["pct_text"], fg=val_color)
+        self.tank_week_lbl.configure(text=f"Wk {tank['used_pct']:.0f}% · {tank['pace_pct']:.0f}% pace")
 
         advice = compute_advice(advice_pools, now_ts=now_ts, preferred="claude_code")
         self.adv_first_lbl.configure(text=advice["spend_first"])
@@ -808,12 +883,279 @@ class UsageOverlayApp:
 
         self._update_status_dot()
 
-        if self.tray:
-            tip = f"AI Left (5h/7d): {tip_parts[0]} | {codex_tip} | {tip_parts[1]} | {tip_parts[2]}"
-            self.tray.update_tooltip(tip)
+        self._base_tray_tip = f"AI Left (5h/7d): {tip_parts[0]} | {codex_tip} | {tip_parts[1]} | {tip_parts[2]}"
+        self._update_tray_tooltip()
 
         if self._visible:
             self._reposition_if_docked()
+
+    def _update_tray_tooltip(self) -> None:
+        if not self.tray or not self._base_tray_tip:
+            return
+        prefix = self._claude_summary.get("tooltip_prefix", "")
+        self.tray.update_tooltip(f"{prefix}{self._base_tray_tip}")
+
+    def _schedule_claude_status_poll(self) -> None:
+        if self._quitting:
+            return
+        self._status_poll_after_id = self.root.after(600, self._claude_status_tick)
+
+    def _claude_status_tick(self) -> None:
+        if self._quitting:
+            return
+        self._poll_claude_status(initial=False)
+        self._schedule_claude_status_poll()
+
+    def _poll_claude_status(self, initial: bool = False) -> None:
+        now_ts = time.time()
+        done_ttl_sec = max(60, int(self.cfg.get("notify_ttl_minutes", 30)) * 60)
+        sessions = read_claude_sessions(
+            self._claude_status_dir,
+            now_ts=now_ts,
+            done_ttl_sec=done_ttl_sec,
+        )
+
+        fg_info = get_foreground_window_info()
+        fg_key = (
+            (
+                int(fg_info["hwnd"]),
+                str(fg_info["exe_name"]),
+                extract_vscode_workspace_name(str(fg_info["title"])) or "",
+            )
+            if fg_info
+            else None
+        )
+        fg_changed = fg_key is not None and fg_key != self._last_fg_key
+        self._last_fg_key = fg_key
+
+        sound_to_play: str | None = None
+        sound_provider: str = "claude_code"
+        sound_ts: int = 0
+        for s in sessions:
+            sid = s["session_id"]
+            status = s["status"]
+            ts_ms = int(s["updated_at_ms"])
+            prov = s.get("provider", "claude_code")
+            if status in ("done", "needs_input"):
+                prev_ts = self._seen_claude_sound_ts.get(sid, 0)
+                if ts_ms > prev_ts:
+                    self._seen_claude_sound_ts[sid] = ts_ms
+                    if not initial:
+                        if status == "needs_input" and self.cfg.get("notify_on_needs_input", True):
+                            if sound_to_play != "needs_input" or ts_ms >= sound_ts:
+                                sound_to_play = "needs_input"
+                                sound_provider = prov
+                                sound_ts = ts_ms
+                        elif status == "done" and sound_to_play != "needs_input":
+                            if sound_to_play is None or ts_ms >= sound_ts:
+                                sound_to_play = "done"
+                                sound_provider = prov
+                                sound_ts = ts_ms
+
+        if sound_to_play and self.cfg.get("notify_sound", True):
+            play_notification_sound(sound_to_play, provider=sound_provider)
+
+        if not initial and fg_info:
+            active_alerts = [
+                s
+                for s in sessions
+                if s["status"] in ("done", "needs_input")
+                and int(self._claude_dismissed.get(s["session_id"], 0)) < int(s["updated_at_ms"])
+            ]
+            if active_alerts:
+                to_dismiss = find_alerts_dismissed_by_focus(
+                    active_alerts,
+                    fg_info,
+                    get_last_input_epoch_ms(),
+                    fg_changed,
+                )
+                if to_dismiss:
+                    for s in to_dismiss:
+                        sid = s["session_id"]
+                        prev = int(self._claude_dismissed.get(sid, 0))
+                        self._claude_dismissed[sid] = max(prev, int(s["updated_at_ms"]))
+                    save_dismissed(self._dismissed_path, self._claude_dismissed)
+
+        full_summary = summarize_provider_alerts(sessions, self._claude_dismissed, now_ts=now_ts)
+        overall = full_summary["overall"]
+        by_provider = full_summary["by_provider"]
+        sig = (
+            overall["state"],
+            overall["collapsed_text"],
+            self._collapsed,
+            tuple(
+                (
+                    p_key,
+                    by_provider[p_key]["state"],
+                    len(by_provider[p_key]["working"]),
+                    tuple(
+                        (
+                            s["session_id"],
+                            s["status"],
+                            s["project"],
+                            s.get("source", ""),
+                            s["message"],
+                            fmt_alert_age(s["updated_at_ms"], now_ts),
+                        )
+                        for s in by_provider[p_key]["alerts"][:5]
+                    ),
+                    len(by_provider[p_key]["alerts"]),
+                )
+                for p_key in PROVIDER_ORDER
+            ),
+        )
+        if sig != self._last_claude_render_sig:
+            self._last_claude_render_sig = sig
+            self._claude_summary = overall
+            self._provider_summaries = by_provider
+            self._render_claude_status(now_ts)
+            self._update_tray_tooltip()
+            if self._visible:
+                self._reposition_if_docked()
+
+    def _on_claude_pill_click(self) -> None:
+        self._on_provider_pill_click("claude_code")
+
+    def _on_provider_pill_click(self, provider_key: str) -> None:
+        prov_sum = self._provider_summaries.get(provider_key) or {}
+        if prov_sum.get("state") in ("done", "needs_input"):
+            self._dismiss_provider_alerts(provider_key)
+
+    def _dismiss_claude_session(self, session_id: str, updated_at_ms: int) -> None:
+        prev = int(self._claude_dismissed.get(session_id, 0))
+        self._claude_dismissed[session_id] = max(prev, int(updated_at_ms))
+        save_dismissed(self._dismissed_path, self._claude_dismissed)
+        self._last_claude_render_sig = None
+        self._poll_claude_status(initial=True)
+
+    def _dismiss_provider_alerts(self, provider_key: str) -> None:
+        prov_sum = self._provider_summaries.get(provider_key) or {}
+        alerts = prov_sum.get("alerts") or []
+        if not alerts:
+            return
+        for s in alerts:
+            sid = s["session_id"]
+            prev = int(self._claude_dismissed.get(sid, 0))
+            self._claude_dismissed[sid] = max(prev, int(s["updated_at_ms"]))
+        save_dismissed(self._dismissed_path, self._claude_dismissed)
+        self._last_claude_render_sig = None
+        self._poll_claude_status(initial=True)
+
+    def _dismiss_all_claude_alerts(self) -> None:
+        alerts = self._claude_summary.get("alerts") or []
+        if not alerts:
+            return
+        for s in alerts:
+            sid = s["session_id"]
+            prev = int(self._claude_dismissed.get(sid, 0))
+            self._claude_dismissed[sid] = max(prev, int(s["updated_at_ms"]))
+        save_dismissed(self._dismissed_path, self._claude_dismissed)
+        self._last_claude_render_sig = None
+        self._poll_claude_status(initial=True)
+
+    def _render_claude_status(self, now_ts: float | None = None) -> None:
+        overall = self._claude_summary
+        overall_state = overall["state"]
+        overall_alerts = overall["alerts"]
+
+        if overall_state == "needs_input":
+            self.root.configure(bg=ACCENT_WARN)
+        elif overall_state == "done":
+            self.root.configure(bg=ACCENT_CODEX)
+        else:
+            self.root.configure(bg=BG_OUTER)
+
+        for p_key in PROVIDER_ORDER:
+            card = self._cards.get(p_key)
+            if not card:
+                continue
+            summary = self._provider_summaries.get(p_key) or summarize_claude_alerts([], {})
+            state = summary["state"]
+            alerts = summary["alerts"]
+            pill = card["status_pill"]
+            alerts_frame = card["alerts_frame"]
+
+            if state == "needs_input":
+                card["stripe"].configure(bg=ACCENT_WARN)
+            elif state == "done":
+                card["stripe"].configure(bg=ACCENT_CODEX)
+            else:
+                card["stripe"].configure(bg=card["accent"])
+
+            pill_text = summary["card_pill_text"]
+            if state == "needs_input":
+                pill.configure(text=pill_text, fg=ACCENT_WARN, bg=BG_INPUT_PILL, cursor="hand2")
+                pill.pack(side="right")
+            elif state == "done":
+                pill.configure(text=pill_text, fg=ACCENT_CODEX, bg=BG_DONE_PILL, cursor="hand2")
+                pill.pack(side="right")
+            elif state == "working":
+                pill.configure(text=pill_text, fg=card["accent"], bg=BG_PILL, cursor="")
+                pill.pack(side="right")
+            else:
+                pill.pack_forget()
+
+            for child in alerts_frame.winfo_children():
+                child.destroy()
+
+            if alerts:
+                alerts_frame.pack(fill="x", pady=(6, 0))
+                for s in alerts[:4]:
+                    is_input = s["status"] == "needs_input"
+                    row_bg = BG_INPUT_PILL if is_input else BG_DONE_PILL
+                    row_fg = ACCENT_WARN if is_input else ACCENT_CODEX
+                    badge = "!" if is_input else "✓"
+                    detail = s["message"] if (is_input and s["message"]) else fmt_alert_age(s["updated_at_ms"], now_ts)
+                    src = str(s.get("source") or "").strip()
+                    proj_label = f"{s['project']} ({src})" if src else str(s["project"])
+
+                    row = tk.Frame(alerts_frame, bg=row_bg, cursor="hand2")
+                    row.pack(fill="x", pady=(0, 3))
+
+                    badge_lbl = tk.Label(row, text=badge, font=(FONT_FAMILY, 8, "bold"), fg=row_fg, bg=row_bg, padx=6, pady=2, cursor="hand2")
+                    badge_lbl.pack(side="left")
+
+                    text_lbl = tk.Label(
+                        row,
+                        text=f"{proj_label} · {detail}",
+                        font=(FONT_FAMILY, 8),
+                        fg=FG_TEXT,
+                        bg=row_bg,
+                        anchor="w",
+                        cursor="hand2",
+                    )
+                    text_lbl.pack(side="left", fill="x", expand=True, pady=2)
+
+                    close_lbl = tk.Label(row, text="✕", font=(FONT_FAMILY, 7, "bold"), fg=FG_MUTED, bg=row_bg, padx=6, pady=2, cursor="hand2")
+                    close_lbl.pack(side="right")
+
+                    sid = s["session_id"]
+                    ts_ms = int(s["updated_at_ms"])
+                    for w in (row, badge_lbl, text_lbl, close_lbl):
+                        w.bind("<Button-1>", lambda _e, s_id=sid, t_ms=ts_ms: self._dismiss_claude_session(s_id, t_ms))
+
+                if len(alerts) > 4:
+                    tk.Label(
+                        alerts_frame,
+                        text=f"+{len(alerts) - 4} more",
+                        font=(FONT_FAMILY, 7),
+                        fg=FG_DIM,
+                        bg=BG_CARD,
+                        anchor="w",
+                    ).pack(fill="x")
+            else:
+                alerts_frame.pack_forget()
+
+        if self._collapsed and overall_alerts:
+            is_input = overall_state == "needs_input"
+            bar_bg = BG_INPUT_PILL if is_input else BG_DONE_PILL
+            bar_fg = ACCENT_WARN if is_input else ACCENT_CODEX
+            self.collapsed_alert_bar.configure(bg=bar_bg)
+            self.collapsed_alert_lbl.configure(text=overall["collapsed_text"], fg=bar_fg, bg=bar_bg)
+            self.collapsed_alert_close.configure(bg=bar_bg)
+            self.collapsed_alert_bar.pack(fill="x", padx=12, pady=(0, 8), after=self.header)
+        else:
+            self.collapsed_alert_bar.pack_forget()
 
     def _update_status_dot(self) -> None:
         if self._sync_in_progress:
@@ -836,11 +1178,16 @@ class UsageOverlayApp:
             except Exception as exc:
                 res = {"errors": [str(exc)], "synced_at": int(time.time())}
             if not self._quitting:
-                self.root.after(0, lambda: self._on_sync_done(res))
+                try:
+                    self.root.after(0, lambda: self._on_sync_done(res))
+                except (RuntimeError, tk.TclError):
+                    pass
 
         threading.Thread(target=worker, name="SyncWorker", daemon=True).start()
 
     def _on_sync_done(self, res: dict[str, Any]) -> None:
+        if self._quitting:
+            return
         self._sync_in_progress = False
         self._last_synced_at = res.get("synced_at", int(time.time()))
         self._last_errors = res.get("errors") or []
@@ -850,7 +1197,7 @@ class UsageOverlayApp:
         if self._quitting:
             return
         ms = max(5, int(self.cfg.get("refresh_seconds", 300))) * 1000
-        self.root.after(ms, self._auto_sync_tick)
+        self._auto_sync_after_id = self.root.after(ms, self._auto_sync_tick)
 
     def _auto_sync_tick(self) -> None:
         if self._quitting:
@@ -946,6 +1293,9 @@ class UsageOverlayApp:
             self.body_frame.pack(fill="x")
             self.header.pack_configure(pady=(10, 8))
         self._update_collapse_btn_style()
+        if hasattr(self, "collapsed_alert_bar"):
+            self._last_claude_render_sig = None
+            self._render_claude_status()
 
     def toggle_collapse(self) -> None:
         self._set_collapsed(not self._collapsed)
@@ -1004,6 +1354,8 @@ class UsageOverlayApp:
             is_startup_cb=is_startup_enabled,
             on_toggle_advisor=lambda: self.root.after(0, self.toggle_advisor),
             is_advisor_cb=lambda: self._advisor_open,
+            on_toggle_sound=lambda: self.root.after(0, self.toggle_sound),
+            is_sound_cb=lambda: bool(self.cfg.get("notify_sound", True)),
         )
         self.tray.start()
 
@@ -1011,8 +1363,20 @@ class UsageOverlayApp:
         if self._quitting:
             return
         self._quitting = True
+        for job_id in (self._status_poll_after_id, self._auto_sync_after_id):
+            if job_id is not None:
+                try:
+                    self.root.after_cancel(job_id)
+                except tk.TclError:
+                    pass
+        write_overlay_presence(None, bool(self.cfg.get("notify_sound", True)), self._claude_status_dir)
         if self.tray:
             self.tray.stop()
+        if hasattr(self, "_cal_vars"):
+            self._cal_vars.clear()
+        for attr in ("opacity_var", "startup_var", "sound_var"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
         self.root.quit()
         self.root.destroy()
 
