@@ -69,6 +69,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "refresh_seconds": 300,
     "always_on_top": True,
     "show_advisor": False,
+    "collapsed": False,
     "opacity": 0.95,
     "default_window": "5h",
     "window_pos": None,

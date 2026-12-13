@@ -129,6 +129,7 @@ class UsageOverlayApp:
         self.root.attributes("-alpha", float(cfg.get("opacity", 0.95)))
 
         self._visible = not start_minimized
+        self._collapsed = bool(cfg.get("collapsed", False))
         self._advisor_open = bool(cfg.get("show_advisor", False))
         self._settings_open = False
         self._sync_in_progress = False
@@ -163,7 +164,7 @@ class UsageOverlayApp:
 
         # Header
         self.header = tk.Frame(self.container, bg=BG_MAIN, cursor="fleur")
-        self.header.pack(fill="x", padx=12, pady=(10, 8))
+        self.header.pack(fill="x", padx=12, pady=(8, 8) if self._collapsed else (10, 8))
 
         left_hdr = tk.Frame(self.header, bg=BG_MAIN)
         left_hdr.pack(side="left", fill="x", expand=True)
@@ -181,9 +182,11 @@ class UsageOverlayApp:
         self.btn_refresh = self._make_icon_btn(right_hdr, "↻", self.trigger_sync)
         self.btn_top = self._make_icon_btn(right_hdr, "📌", self.toggle_topmost)
         self.btn_settings = self._make_icon_btn(right_hdr, "⚙", self.toggle_settings)
+        self.btn_collapse = self._make_icon_btn(right_hdr, "▴" if self._collapsed else "▾", self.toggle_collapse)
         self.btn_close = self._make_icon_btn(right_hdr, "✕", self.hide_overlay)
         self._update_topmost_btn_style()
         self._update_advisor_btn_style()
+        self._update_collapse_btn_style()
 
         for widget in (self.header, left_hdr, self.status_dot, self.title_lbl):
             widget.bind("<ButtonPress-1>", self._on_drag_start)
@@ -191,21 +194,26 @@ class UsageOverlayApp:
             widget.bind("<ButtonRelease-1>", self._on_drag_end)
             widget.bind("<Double-Button-1>", self._snap_to_corner)
 
+        # Collapsible body wrapping cards, advisor, and settings
+        self.body_frame = tk.Frame(self.container, bg=BG_MAIN)
+        if not self._collapsed:
+            self.body_frame.pack(fill="x")
+
         # Cards container
-        self.cards_frame = tk.Frame(self.container, bg=BG_MAIN)
+        self.cards_frame = tk.Frame(self.body_frame, bg=BG_MAIN)
         self.cards_frame.pack(fill="x", padx=12, pady=(0, 3))
 
         for key, title, accent, _is_live in PROVIDER_CARDS:
             self._cards[key] = self._build_percent_card(self.cards_frame, title, accent)
 
         # Collapsible Usage Advisor card (toggled by ✦)
-        self.advisor_frame = tk.Frame(self.container, bg=BG_CARD)
+        self.advisor_frame = tk.Frame(self.body_frame, bg=BG_CARD)
         self._build_advisor_panel()
         if self._advisor_open:
             self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
 
         # Collapsible settings & calibration drawer (hidden initially)
-        self.settings_frame = tk.Frame(self.container, bg=BG_CARD)
+        self.settings_frame = tk.Frame(self.body_frame, bg=BG_CARD)
         self._build_settings_panel()
 
     def _make_icon_btn(self, parent: tk.Widget, text: str, cmd: Any) -> tk.Label:
@@ -232,6 +240,8 @@ class UsageOverlayApp:
             return ACCENT_AG_GEMINI
         if lbl is self.btn_settings and self._settings_open:
             return ACCENT_AG_GEMINI
+        if lbl is self.btn_collapse and self._collapsed:
+            return ACCENT_AG_GEMINI
         return FG_MUTED
 
     def _update_topmost_btn_style(self) -> None:
@@ -239,6 +249,12 @@ class UsageOverlayApp:
 
     def _update_advisor_btn_style(self) -> None:
         self.btn_advisor.configure(fg=ACCENT_ADVISOR if self._advisor_open else FG_MUTED)
+
+    def _update_collapse_btn_style(self) -> None:
+        self.btn_collapse.configure(
+            text="▴" if self._collapsed else "▾",
+            fg=ACCENT_AG_GEMINI if self._collapsed else FG_MUTED,
+        )
 
     def _build_advisor_panel(self) -> None:
         stripe = tk.Frame(self.advisor_frame, bg=ACCENT_ADVISOR, width=3)
@@ -737,11 +753,29 @@ class UsageOverlayApp:
         self._update_topmost_btn_style()
         save_config(self.cfg)
 
+    def _set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        self.cfg["collapsed"] = self._collapsed
+        save_config(self.cfg)
+        if self._collapsed:
+            self.body_frame.pack_forget()
+            self.header.pack_configure(pady=(8, 8))
+        else:
+            self.body_frame.pack(fill="x")
+            self.header.pack_configure(pady=(10, 8))
+        self._update_collapse_btn_style()
+
+    def toggle_collapse(self) -> None:
+        self._set_collapsed(not self._collapsed)
+        self._reposition_if_docked()
+
     def toggle_advisor(self) -> None:
         self._advisor_open = not self._advisor_open
         self.cfg["show_advisor"] = self._advisor_open
         save_config(self.cfg)
         if self._advisor_open:
+            if self._collapsed:
+                self._set_collapsed(False)
             if self._settings_open:
                 self.advisor_frame.pack(fill="x", padx=12, pady=(0, 7), before=self.settings_frame)
             else:
@@ -754,6 +788,8 @@ class UsageOverlayApp:
     def toggle_settings(self) -> None:
         self._settings_open = not self._settings_open
         if self._settings_open:
+            if self._collapsed:
+                self._set_collapsed(False)
             self.startup_var.set(is_startup_enabled())
             self.cal_hint_lbl.configure(text="")
             self.settings_frame.pack(fill="x", padx=12, pady=(0, 10))
