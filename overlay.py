@@ -20,14 +20,17 @@ from claude_status import (
     extract_vscode_workspace_name,
     find_alerts_dismissed_by_focus,
     fmt_alert_age,
+    focus_session_window,
     get_foreground_window_info,
     get_last_input_epoch_ms,
+    is_distinct_chat_title,
     load_dismissed,
     play_notification_sound,
     read_claude_sessions,
     save_dismissed,
     summarize_claude_alerts,
     summarize_provider_alerts,
+    truncate_title,
     write_overlay_presence,
 )
 from config import (
@@ -270,6 +273,7 @@ class UsageOverlayApp:
             fg=ACCENT_CODEX,
             bg=BG_DONE_PILL,
             anchor="w",
+            justify="left",
         )
         self.collapsed_alert_lbl.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=4)
         self.collapsed_alert_close = tk.Label(
@@ -283,8 +287,9 @@ class UsageOverlayApp:
             cursor="hand2",
         )
         self.collapsed_alert_close.pack(side="right")
-        for w in (self.collapsed_alert_bar, self.collapsed_alert_lbl, self.collapsed_alert_close):
-            w.bind("<Button-1>", lambda _e: self._dismiss_all_claude_alerts())
+        for w in (self.collapsed_alert_bar, self.collapsed_alert_lbl):
+            w.bind("<Button-1>", lambda _e: self._on_collapsed_alert_click())
+        self.collapsed_alert_close.bind("<Button-1>", lambda _e: self._dismiss_all_claude_alerts())
 
         # Collapsible body wrapping today's tank, cards, advisor, and settings
         self.body_frame = tk.Frame(self.container, bg=BG_MAIN)
@@ -605,6 +610,26 @@ class UsageOverlayApp:
         test_snd_btn.pack(side="right")
         test_snd_btn.bind("<Button-1>", lambda _e: play_notification_sound("done"))
 
+        # Auto-dismiss on window focus row
+        focus_row = tk.Frame(pad, bg=BG_CARD)
+        focus_row.pack(fill="x", pady=(4, 0))
+        self.auto_dismiss_focus_var = tk.BooleanVar(value=bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
+        focus_cb = tk.Checkbutton(
+            focus_row,
+            text="Auto-dismiss on window focus",
+            variable=self.auto_dismiss_focus_var,
+            command=self._on_auto_dismiss_focus_checkbox,
+            font=(FONT_FAMILY, 8),
+            fg=FG_TEXT,
+            bg=BG_CARD,
+            selectcolor=BG_BAR_TRACK,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            bd=0,
+            highlightthickness=0,
+        )
+        focus_cb.pack(side="left")
+
         # Startup & Snap row
         act_row = tk.Frame(pad, bg=BG_CARD)
         act_row.pack(fill="x", pady=(4, 0))
@@ -642,6 +667,25 @@ class UsageOverlayApp:
         self.cfg["notify_sound"] = bool(self.sound_var.get())
         save_config(self.cfg)
         write_overlay_presence(os.getpid(), bool(self.cfg["notify_sound"]), self._claude_status_dir)
+
+    @staticmethod
+    def _build_fg_key(fg_info: dict[str, Any] | None) -> tuple[int, str, str] | None:
+        if not fg_info:
+            return None
+        return (
+            int(fg_info["hwnd"]),
+            str(fg_info["exe_name"]),
+            extract_vscode_workspace_name(str(fg_info["title"])) or "",
+        )
+
+    def _on_auto_dismiss_focus_checkbox(self) -> None:
+        enabled = bool(self.auto_dismiss_focus_var.get())
+        self.cfg["notify_auto_dismiss_on_focus"] = enabled
+        save_config(self.cfg)
+        if enabled:
+            self._last_fg_key = self._build_fg_key(get_foreground_window_info())
+        else:
+            self._last_fg_key = None
 
     def toggle_sound(self) -> None:
         new_val = not bool(self.cfg.get("notify_sound", True))
@@ -915,16 +959,9 @@ class UsageOverlayApp:
             done_ttl_sec=done_ttl_sec,
         )
 
-        fg_info = get_foreground_window_info()
-        fg_key = (
-            (
-                int(fg_info["hwnd"]),
-                str(fg_info["exe_name"]),
-                extract_vscode_workspace_name(str(fg_info["title"])) or "",
-            )
-            if fg_info
-            else None
-        )
+        auto_dismiss_focus = bool(self.cfg.get("notify_auto_dismiss_on_focus", False))
+        fg_info = get_foreground_window_info() if auto_dismiss_focus else None
+        fg_key = self._build_fg_key(fg_info)
         fg_changed = fg_key is not None and fg_key != self._last_fg_key
         self._last_fg_key = fg_key
 
@@ -955,7 +992,7 @@ class UsageOverlayApp:
         if sound_to_play and self.cfg.get("notify_sound", True):
             play_notification_sound(sound_to_play, provider=sound_provider)
 
-        if not initial and fg_info:
+        if auto_dismiss_focus and not initial and fg_info:
             active_alerts = [
                 s
                 for s in sessions
@@ -993,6 +1030,7 @@ class UsageOverlayApp:
                             s["session_id"],
                             s["status"],
                             s["project"],
+                            s.get("title", ""),
                             s.get("source", ""),
                             s["message"],
                             fmt_alert_age(s["updated_at_ms"], now_ts),
@@ -1016,10 +1054,35 @@ class UsageOverlayApp:
     def _on_claude_pill_click(self) -> None:
         self._on_provider_pill_click("claude_code")
 
+    def _focus_and_dismiss_session(self, session: dict[str, Any]) -> bool:
+        sid = str(session.get("session_id") or "")
+        ts_ms = int(session.get("updated_at_ms") or 0)
+        if sid:
+            self._dismiss_claude_session(sid, ts_ms)
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        return focus_session_window(session)
+
+    def _on_alert_row_click(self, session: dict[str, Any]) -> str:
+        self._focus_and_dismiss_session(session)
+        return "break"
+
+    def _on_collapsed_alert_click(self) -> str:
+        alerts = self._claude_summary.get("alerts") or []
+        if alerts:
+            self._focus_and_dismiss_session(dict(alerts[0]))
+        return "break"
+
     def _on_provider_pill_click(self, provider_key: str) -> None:
         prov_sum = self._provider_summaries.get(provider_key) or {}
         if prov_sum.get("state") in ("done", "needs_input"):
-            self._dismiss_provider_alerts(provider_key)
+            alerts = prov_sum.get("alerts") or []
+            if alerts:
+                self._focus_and_dismiss_session(dict(alerts[0]))
+            else:
+                self._dismiss_provider_alerts(provider_key)
 
     def _dismiss_claude_session(self, session_id: str, updated_at_ms: int) -> None:
         prev = int(self._claude_dismissed.get(session_id, 0))
@@ -1108,6 +1171,10 @@ class UsageOverlayApp:
                     detail = s["message"] if (is_input and s["message"]) else fmt_alert_age(s["updated_at_ms"], now_ts)
                     src = str(s.get("source") or "").strip()
                     proj_label = f"{s['project']} ({src})" if src else str(s["project"])
+                    row_text = f"{proj_label} · {detail}"
+                    chat_title = str(s.get("title") or "").strip()
+                    if is_distinct_chat_title(chat_title, str(s.get("project") or "")):
+                        row_text = f"{row_text}\n{truncate_title(chat_title, 42)}"
 
                     row = tk.Frame(alerts_frame, bg=row_bg, cursor="hand2")
                     row.pack(fill="x", pady=(0, 3))
@@ -1117,11 +1184,12 @@ class UsageOverlayApp:
 
                     text_lbl = tk.Label(
                         row,
-                        text=f"{proj_label} · {detail}",
+                        text=row_text,
                         font=(FONT_FAMILY, 8),
                         fg=FG_TEXT,
                         bg=row_bg,
                         anchor="w",
+                        justify="left",
                         cursor="hand2",
                     )
                     text_lbl.pack(side="left", fill="x", expand=True, pady=2)
@@ -1131,8 +1199,10 @@ class UsageOverlayApp:
 
                     sid = s["session_id"]
                     ts_ms = int(s["updated_at_ms"])
-                    for w in (row, badge_lbl, text_lbl, close_lbl):
-                        w.bind("<Button-1>", lambda _e, s_id=sid, t_ms=ts_ms: self._dismiss_claude_session(s_id, t_ms))
+                    session_snapshot = dict(s)
+                    for w in (row, badge_lbl, text_lbl):
+                        w.bind("<Button-1>", lambda _e, sess=session_snapshot: self._on_alert_row_click(sess))
+                    close_lbl.bind("<Button-1>", lambda _e, s_id=sid, t_ms=ts_ms: self._dismiss_claude_session(s_id, t_ms))
 
                 if len(alerts) > 4:
                     tk.Label(
@@ -1323,6 +1393,8 @@ class UsageOverlayApp:
             if self._collapsed:
                 self._set_collapsed(False)
             self.startup_var.set(is_startup_enabled())
+            if hasattr(self, "auto_dismiss_focus_var"):
+                self.auto_dismiss_focus_var.set(bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
             self.cal_hint_lbl.configure(text="")
             self.settings_frame.pack(fill="x", padx=12, pady=(0, 10))
             self.btn_settings.configure(fg=ACCENT_AG_GEMINI)
@@ -1374,7 +1446,7 @@ class UsageOverlayApp:
             self.tray.stop()
         if hasattr(self, "_cal_vars"):
             self._cal_vars.clear()
-        for attr in ("opacity_var", "startup_var", "sound_var"):
+        for attr in ("opacity_var", "startup_var", "sound_var", "auto_dismiss_focus_var"):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         self.root.quit()

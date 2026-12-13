@@ -18,8 +18,10 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from claude_status import (
+    extract_editor_workspace_name,
     extract_vscode_workspace_name,
     find_alerts_dismissed_by_focus,
+    find_window_for_session,
     load_dismissed,
     read_claude_sessions,
     save_dismissed,
@@ -772,6 +774,7 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
             db = UsageDB(root / "usage.db")
             dismissed_path = root / "dismissed.json"
             cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["notify_auto_dismiss_on_focus"] = True
             cfg["roots"] = {
                 "claude_projects": str(root / "empty_claude"),
                 "codex_sessions": str(root / "empty_codex"),
@@ -840,6 +843,534 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     self.assertEqual(app._cards["antigravity_gemini"]["status_pill"].winfo_manager(), "")
                     self.assertEqual(app._cards["claude_code"]["status_pill"].cget("text"), "✓ DONE")
                     app.root.update()
+                finally:
+                    app.quit_app()
+                    del app
+                    gc.collect()
+
+    def test_ag_title_enrichment_and_find_window_for_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "claude-status"
+            status_dir.mkdir(parents=True)
+            ag_db_path = root / "conversation_summaries.db"
+
+            conn = sqlite3.connect(ag_db_path)
+            conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, nesting_depth INTEGER, parent_conversation_id TEXT)"
+            )
+            conn.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT)")
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('conv-named-ws', 'Task Notification Window Focus', 0, '')"
+            )
+            conn.commit()
+            conn.close()
+
+            _run_hook(
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "conversationId": "conv-named-ws",
+                    "modelName": "gemini-3-pro",
+                    "transcriptPath": r"C:\Users\iF3LL\.gemini\antigravity\brain\conv-named-ws\transcript.jsonl",
+                    "workspacePaths": [r"C:\Users\iF3LL\Documents\code grind\vibe\ai-usage-tracker"],
+                },
+                status_dir,
+                mode="antigravity",
+            )
+            sessions = read_claude_sessions(status_dir, ag_db_paths=[ag_db_path])
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["project"], "ai-usage-tracker")
+            self.assertEqual(sessions[0]["title"], "Task Notification Window Focus")
+
+        self.assertEqual(extract_editor_workspace_name("main.py - my-app - Cursor", "cursor.exe"), "my-app")
+        self.assertEqual(extract_editor_workspace_name("app.ts - other - Windsurf", "windsurf.exe"), "other")
+        self.assertIsNone(extract_editor_workspace_name("my-app - Visual Studio Code", "notepad.exe"))
+
+        windows = [
+            {"hwnd": 101, "pid": 1, "exe_name": "code.exe", "title": "Claude Code - ai-tutor-god - Visual Studio Code", "minimized": False},
+            {"hwnd": 102, "pid": 2, "exe_name": "code - insiders.exe", "title": "App (Workspace) [WSL] - other-app - Visual Studio Code - Insiders", "minimized": True},
+            {"hwnd": 103, "pid": 3, "exe_name": "cursor.exe", "title": "index.ts - cursor-proj - Cursor", "minimized": False},
+            {"hwnd": 104, "pid": 4, "exe_name": "windowsterminal.exe", "title": "Claude Code - cli-repo", "minimized": False},
+            {"hwnd": 105, "pid": 5, "exe_name": "pwsh.exe", "title": "Codex", "minimized": False},
+            {"hwnd": 106, "pid": 6, "exe_name": "antigravity.exe", "title": "Unrelated Tab", "minimized": False},
+            {"hwnd": 107, "pid": 7, "exe_name": "antigravity.exe", "title": "Task Notification Window ...", "minimized": True},
+        ]
+
+        # Exact VS Code match vs parent-folder match (minimized Insiders window still matches)
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "claude_code",
+                    "project": "frontend",
+                    "cwd": r"C:\Users\iF3LL\Documents\code grind\ai-tutor-god\frontend",
+                },
+                windows,
+            )["hwnd"],
+            101,
+        )
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "codex",
+                    "project": "other-app",
+                    "cwd": r"C:\Users\iF3LL\Documents\other-app",
+                },
+                windows,
+            )["hwnd"],
+            102,
+        )
+
+        # Cursor / Windsurf workspace match
+        self.assertEqual(
+            find_window_for_session(
+                {"provider": "claude_code", "project": "cursor-proj", "cwd": r"C:\work\cursor-proj"},
+                windows,
+            )["hwnd"],
+            103,
+        )
+
+        # Terminal match by project name vs provider keyword fallback
+        self.assertEqual(
+            find_window_for_session(
+                {"provider": "claude_code", "project": "cli-repo", "cwd": r"C:\work\cli-repo"},
+                windows,
+            )["hwnd"],
+            104,
+        )
+        self.assertEqual(
+            find_window_for_session(
+                {"provider": "codex", "project": "unknown-term-proj", "cwd": r"C:\work\unknown-term-proj"},
+                windows,
+            )["hwnd"],
+            105,
+        )
+
+        # Antigravity App matches truncated title over earlier unrelated antigravity.exe window
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "antigravity_gemini",
+                    "source": "App",
+                    "project": "ai-usage-tracker",
+                    "title": "Task Notification Window Focus",
+                },
+                windows,
+            )["hwnd"],
+            107,
+        )
+        # Antigravity App falls back to Z-order first antigravity.exe if active tab differs
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "antigravity_partner",
+                    "source": "App",
+                    "project": "Some Background Chat",
+                    "title": "Some Background Chat",
+                },
+                windows,
+            )["hwnd"],
+            106,
+        )
+        # Strict source separation: AG VS Code picks code.exe, AG CLI picks terminal
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "antigravity_gemini",
+                    "source": "VS Code",
+                    "project": "ai-tutor-god",
+                    "cwd": r"C:\Users\iF3LL\Documents\code grind\ai-tutor-god",
+                },
+                windows,
+            )["hwnd"],
+            101,
+        )
+        self.assertEqual(
+            find_window_for_session(
+                {
+                    "provider": "antigravity_gemini",
+                    "source": "CLI",
+                    "project": "cli-repo",
+                    "cwd": r"C:\work\cli-repo",
+                },
+                windows,
+            )["hwnd"],
+            104,
+        )
+        # No matching window returns None
+        self.assertIsNone(
+            find_window_for_session(
+                {"provider": "antigravity_gemini", "source": "VS Code", "project": "nope", "cwd": r"C:\nope"},
+                windows,
+            )
+        )
+        self.assertIsNone(
+            find_window_for_session(
+                {"provider": "claude_code", "project": "nope", "cwd": r"C:\nope"},
+                [w for w in windows if w["exe_name"] in ("antigravity.exe", "cursor.exe")],
+            )
+        )
+
+    def test_overlay_click_notification_focuses_and_dismisses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "claude-status"
+            status_dir.mkdir(parents=True)
+            db = UsageDB(root / "usage.db")
+            dismissed_path = root / "dismissed.json"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["roots"] = {
+                "claude_projects": str(root / "empty_claude"),
+                "codex_sessions": str(root / "empty_codex"),
+                "antigravity_brains": [],
+                "gemini_cli_tmp": str(root / "empty_gem"),
+            }
+
+            focused_sessions: list[dict] = []
+
+            with (
+                patch.object(overlay_mod, "Win32TrayIcon", _DummyTray),
+                patch.object(overlay_mod, "save_config", lambda _c: None),
+                patch.object(overlay_mod, "play_notification_sound", return_value=True),
+                patch.object(overlay_mod, "sync_all", return_value={"errors": [], "synced_at": int(time.time())}),
+                patch.object(overlay_mod.UsageOverlayApp, "trigger_sync", lambda _self: None),
+                patch.object(overlay_mod, "get_foreground_window_info", return_value=None),
+                patch.object(
+                    overlay_mod,
+                    "focus_session_window",
+                    side_effect=lambda sess, windows=None: focused_sessions.append(dict(sess)) or True,
+                ),
+            ):
+                app = overlay_mod.UsageOverlayApp(
+                    db=db,
+                    cfg=cfg,
+                    start_minimized=True,
+                    claude_status_dir=status_dir,
+                    dismissed_path=dismissed_path,
+                )
+                try:
+                    app.root.attributes("-alpha", 0.0)
+                    app.root.deiconify()
+                    _run_hook(
+                        {"session_id": "cl-1", "hook_event_name": "Stop", "cwd": r"C:\work\proj-one"},
+                        status_dir,
+                    )
+                    _run_hook(
+                        {"session_id": "cl-2", "hook_event_name": "Stop", "cwd": r"C:\work\proj-two"},
+                        status_dir,
+                    )
+                    _run_hook(
+                        {"session_id": "cx-1", "hook_event_name": "Stop", "cwd": r"C:\work\proj-codex"},
+                        status_dir,
+                        mode="codex",
+                        extra_env={"CLAUDE_NOTIFY_SKIP_PARENT_CHECK": "1"},
+                    )
+                    app._poll_claude_status(initial=False)
+                    app.root.update()
+
+                    # 1. Clicking alert row text focuses that exact session and dismisses it
+                    rows = app.claude_alerts_frame.winfo_children()
+                    self.assertEqual(len(rows), 2)
+                    first_row_children = rows[0].winfo_children()
+                    first_text_lbl = first_row_children[1]
+                    first_text_lbl.event_generate("<Button-1>", x=2, y=2)
+                    app.root.update()
+
+                    self.assertEqual(len(focused_sessions), 1)
+                    self.assertEqual(len(app._provider_summaries["claude_code"]["alerts"]), 1)
+
+                    # 2. Clicking row close '✕' dismisses WITHOUT calling focus_session_window
+                    remaining_rows = app.claude_alerts_frame.winfo_children()
+                    close_lbl = remaining_rows[0].winfo_children()[2]
+                    close_lbl.event_generate("<Button-1>", x=2, y=2)
+                    app.root.update()
+
+                    self.assertEqual(len(focused_sessions), 1)
+                    self.assertEqual(app._provider_summaries["claude_code"]["alerts"], [])
+
+                    # 3. Clicking provider status pill focuses & dismisses provider's top alert
+                    app._cards["codex"]["status_pill"].event_generate("<Button-1>", x=2, y=2)
+                    app.root.update()
+                    self.assertEqual(len(focused_sessions), 2)
+                    self.assertEqual(focused_sessions[-1]["session_id"], "codex:cx-1")
+                    self.assertEqual(app._provider_summaries["codex"]["alerts"], [])
+
+                    # 4. Collapsed bar click focuses top alert and leaves second alert visible; collapsed '✕' clears remaining without focusing
+                    _run_hook(
+                        {
+                            "session_id": "cl-3",
+                            "hook_event_name": "Notification",
+                            "notification_type": "permission_prompt",
+                            "message": "Allow Bash?",
+                            "cwd": r"C:\work\proj-three",
+                        },
+                        status_dir,
+                    )
+                    _run_hook(
+                        {"session_id": "cl-4", "hook_event_name": "Stop", "cwd": r"C:\work\proj-four"},
+                        status_dir,
+                    )
+                    app._poll_claude_status(initial=False)
+                    app._set_collapsed(True)
+                    app.root.update()
+
+                    app.collapsed_alert_lbl.event_generate("<Button-1>", x=2, y=2)
+                    app.root.update()
+                    self.assertEqual(len(focused_sessions), 3)
+                    self.assertEqual(focused_sessions[-1]["session_id"], "cl-3")
+                    self.assertEqual(len(app._claude_summary["alerts"]), 1)
+                    self.assertEqual(app._claude_summary["alerts"][0]["session_id"], "cl-4")
+
+                    app.collapsed_alert_close.event_generate("<Button-1>", x=2, y=2)
+                    app.root.update()
+                    self.assertEqual(len(focused_sessions), 3)
+                    self.assertEqual(app._claude_summary["alerts"], [])
+                finally:
+                    app.quit_app()
+                    del app
+                    gc.collect()
+
+    def test_overlay_focus_auto_dismiss_disabled_by_default_and_toggle(self) -> None:
+        self.assertFalse(DEFAULT_CONFIG["notify_auto_dismiss_on_focus"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "claude-status"
+            status_dir.mkdir(parents=True)
+            db = UsageDB(root / "usage.db")
+            dismissed_path = root / "dismissed.json"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["roots"] = {
+                "claude_projects": str(root / "empty_claude"),
+                "codex_sessions": str(root / "empty_codex"),
+                "antigravity_brains": [],
+                "gemini_cli_tmp": str(root / "empty_gem"),
+            }
+
+            fg_calls = 0
+            fg_state: dict[str, object] = {
+                "info": {"hwnd": 2, "pid": 20, "exe_name": "code.exe", "title": "Claude Code - ulti-viewer - Visual Studio Code"},
+                "last_input": int(time.time() * 1000),
+            }
+
+            def _fake_fg() -> object:
+                nonlocal fg_calls
+                fg_calls += 1
+                return fg_state["info"]
+
+            with (
+                patch.object(overlay_mod, "Win32TrayIcon", _DummyTray),
+                patch.object(overlay_mod, "save_config", lambda _c: None),
+                patch.object(overlay_mod, "play_notification_sound", return_value=True),
+                patch.object(overlay_mod, "sync_all", return_value={"errors": [], "synced_at": int(time.time())}),
+                patch.object(overlay_mod.UsageOverlayApp, "trigger_sync", lambda _self: None),
+                patch.object(overlay_mod, "get_foreground_window_info", side_effect=_fake_fg),
+                patch.object(overlay_mod, "get_last_input_epoch_ms", side_effect=lambda: fg_state["last_input"]),
+            ):
+                app = overlay_mod.UsageOverlayApp(
+                    db=db,
+                    cfg=cfg,
+                    start_minimized=True,
+                    claude_status_dir=status_dir,
+                    dismissed_path=dismissed_path,
+                )
+                try:
+                    self.assertFalse(app.auto_dismiss_focus_var.get())
+                    _run_hook(
+                        {"session_id": "cl-ulti", "hook_event_name": "Stop", "cwd": r"C:\Users\iF3LL\Documents\code grind\vibe\ulti-viewer"},
+                        status_dir,
+                    )
+                    app._poll_claude_status(initial=False)
+                    # Switching foreground window while setting is OFF does NOT poll fg or dismiss
+                    self.assertEqual(fg_calls, 0)
+                    self.assertEqual(len(app._provider_summaries["claude_code"]["alerts"]), 1)
+
+                    # Toggling ON seeds _last_fg_key with current window so it does NOT falsely clear immediately
+                    app.auto_dismiss_focus_var.set(True)
+                    app._on_auto_dismiss_focus_checkbox()
+                    self.assertEqual(fg_calls, 1)
+                    fg_state["last_input"] = int(time.time() * 1000) - 5000
+                    app._poll_claude_status(initial=False)
+                    self.assertEqual(len(app._provider_summaries["claude_code"]["alerts"]), 1)
+
+                    # Switching to another window and back (or opening a matching window) now auto-dismisses
+                    fg_state["info"] = {"hwnd": 99, "pid": 99, "exe_name": "explorer.exe", "title": "Desktop"}
+                    app._poll_claude_status(initial=False)
+                    fg_state["info"] = {"hwnd": 2, "pid": 20, "exe_name": "code.exe", "title": "Claude Code - ulti-viewer - Visual Studio Code"}
+                    app._poll_claude_status(initial=False)
+                    self.assertEqual(app._provider_summaries["claude_code"]["alerts"], [])
+                finally:
+                    app.quit_app()
+                    del app
+                    gc.collect()
+
+    def test_claude_and_codex_chat_title_enrichment_and_display(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_dir = root / "claude-status"
+            claude_proj_dir = root / "claude-projects"
+            codex_dir = root / "codex-home"
+            ag_db_path = root / "conversation_summaries.db"
+            status_dir.mkdir(parents=True)
+            codex_dir.mkdir(parents=True)
+
+            # 1. Claude JSONL files: test precedence (custom-title > ai-title > summary > first user) + cache invalidation
+            proj_sub = claude_proj_dir / "c--work-alpha"
+            proj_sub.mkdir(parents=True)
+            cl_custom = proj_sub / "cl-custom.jsonl"
+            cl_custom.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "message": {"content": "Initial prompt text"}}),
+                        json.dumps({"type": "summary", "summary": "Summary fallback"}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Auto AI Title"}),
+                        json.dumps({"type": "custom-title", "customTitle": "Renamed Session Title"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cl_first = proj_sub / "cl-first.jsonl"
+            cl_first.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "message": {"content": "<local-command>ignore</local-command>"}}),
+                        json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": "Fix login redirect loop"}]}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Codex: one in session_index.jsonl, one in state_5.sqlite
+            (codex_dir / "session_index.jsonl").write_text(
+                json.dumps({"id": "cx-idx", "thread_name": "Refactor Queue Worker"}) + "\n",
+                encoding="utf-8",
+            )
+            cx_db = codex_dir / "state_5.sqlite"
+            conn = sqlite3.connect(cx_db)
+            conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, first_user_message TEXT)")
+            conn.execute("INSERT INTO threads VALUES ('cx-db', '', 'Analyze Memory Leak', 'Analyze Memory Leak')")
+            conn.commit()
+            conn.close()
+
+            # 3. Antigravity DB: untitled project gets project=truncated title, so title shouldn't duplicate in UI
+            ag_conn = sqlite3.connect(ag_db_path)
+            ag_conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, nesting_depth INTEGER, parent_conversation_id TEXT)"
+            )
+            ag_conn.execute("CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT)")
+            ag_conn.execute("INSERT INTO conversation_summaries VALUES ('ag-untitled', 'Quick Git Question', 0, '')")
+            ag_conn.commit()
+            ag_conn.close()
+
+            now_ms = int(time.time() * 1000)
+            for fname, payload in (
+                ("cl-custom.json", {"session_id": "cl-custom", "provider": "claude_code", "project": "alpha", "cwd": r"C:\work\alpha", "status": "done", "updated_at_ms": now_ms - 1000}),
+                ("cl-first.json", {"session_id": "cl-first", "provider": "claude_code", "project": "alpha", "cwd": r"C:\work\alpha", "status": "done", "updated_at_ms": now_ms - 2000}),
+                ("codex__cx-idx.json", {"session_id": "codex:cx-idx", "provider": "codex", "project": "beta", "cwd": r"C:\work\beta", "status": "done", "updated_at_ms": now_ms - 3000}),
+                ("codex__cx-db.json", {"session_id": "codex:cx-db", "provider": "codex", "project": "gamma", "cwd": r"C:\work\gamma", "status": "done", "updated_at_ms": now_ms - 4000}),
+                ("ag__ag-untitled.json", {"session_id": "ag:ag-untitled", "provider": "antigravity_gemini", "source": "App", "conversation_id": "ag-untitled", "project": "Antigravity", "status": "done", "updated_at_ms": now_ms - 5000}),
+            ):
+                (status_dir / fname).write_text(json.dumps(payload), encoding="utf-8")
+
+            sessions = read_claude_sessions(
+                status_dir,
+                ag_db_paths=[ag_db_path],
+                claude_projects_dir=claude_proj_dir,
+                codex_dir=codex_dir,
+            )
+            by_sid = {s["session_id"]: s for s in sessions}
+            self.assertEqual(by_sid["cl-custom"]["title"], "Renamed Session Title")
+            self.assertEqual(by_sid["cl-first"]["title"], "Fix login redirect loop")
+            self.assertEqual(by_sid["codex:cx-idx"]["title"], "Refactor Queue Worker")
+            self.assertEqual(by_sid["codex:cx-db"]["title"], "Analyze Memory Leak")
+            self.assertEqual(by_sid["ag:ag-untitled"]["project"], "Quick Git Question")
+            self.assertEqual(by_sid["ag:ag-untitled"]["title"], "Quick Git Question")
+
+            # Verify mtime/size cache updates when Claude JSONL gets a custom-title later
+            with cl_first.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "custom-title", "customTitle": "Updated Custom Name"}) + "\n")
+            sessions_updated = read_claude_sessions(
+                status_dir,
+                ag_db_paths=[ag_db_path],
+                claude_projects_dir=claude_proj_dir,
+                codex_dir=codex_dir,
+            )
+            by_sid_updated = {s["session_id"]: s for s in sessions_updated}
+            self.assertEqual(by_sid_updated["cl-first"]["title"], "Updated Custom Name")
+
+            # 4. Verify UI display in expanded row and collapsed bar (distinct vs non-distinct title)
+            db = UsageDB(root / "usage.db")
+            dismissed_path = root / "dismissed.json"
+            cfg = copy.deepcopy(DEFAULT_CONFIG)
+            cfg["roots"] = {
+                "claude_projects": str(root / "empty_claude"),
+                "codex_sessions": str(root / "empty_codex"),
+                "antigravity_brains": [],
+                "gemini_cli_tmp": str(root / "empty_gem"),
+            }
+            for f in status_dir.glob("*.json"):
+                f.unlink()
+
+            with (
+                patch.object(overlay_mod, "Win32TrayIcon", _DummyTray),
+                patch.object(overlay_mod, "save_config", lambda _c: None),
+                patch.object(overlay_mod, "play_notification_sound", return_value=True),
+                patch.object(overlay_mod, "sync_all", return_value={"errors": [], "synced_at": int(time.time())}),
+                patch.object(overlay_mod.UsageOverlayApp, "trigger_sync", lambda _self: None),
+                patch.object(overlay_mod, "get_foreground_window_info", return_value=None),
+            ):
+                app = overlay_mod.UsageOverlayApp(
+                    db=db,
+                    cfg=cfg,
+                    start_minimized=True,
+                    claude_status_dir=status_dir,
+                    dismissed_path=dismissed_path,
+                )
+                try:
+                    # Distinct title shows on line 2 in expanded row and collapsed bar
+                    (status_dir / "cl-ui.json").write_text(
+                        json.dumps(
+                            {
+                                "session_id": "cl-ui",
+                                "provider": "claude_code",
+                                "project": "alpha",
+                                "title": "Fix Auth Flow",
+                                "status": "done",
+                                "updated_at_ms": int(time.time() * 1000),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    app._poll_claude_status(initial=False)
+                    row_lbl = app.claude_alerts_frame.winfo_children()[0].winfo_children()[1]
+                    self.assertIn("alpha · ", row_lbl.cget("text"))
+                    self.assertIn("\nFix Auth Flow", row_lbl.cget("text"))
+                    app._set_collapsed(True)
+                    self.assertEqual(app.collapsed_alert_lbl.cget("text"), "✓ Done: alpha\nFix Auth Flow")
+                    self.assertNotIn("\n", app.tray.last_tip)
+
+                    # Non-distinct title (project == title) does NOT duplicate line 2
+                    (status_dir / "cl-ui.json").unlink()
+                    (status_dir / "ag__same.json").write_text(
+                        json.dumps(
+                            {
+                                "session_id": "ag:same",
+                                "provider": "antigravity_gemini",
+                                "source": "App",
+                                "project": "Quick Git Question",
+                                "title": "Quick Git Question",
+                                "status": "done",
+                                "updated_at_ms": int(time.time() * 1000) + 1000,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    app._poll_claude_status(initial=False)
+                    ag_row_lbl = app._cards["antigravity_gemini"]["alerts_frame"].winfo_children()[0].winfo_children()[1]
+                    self.assertNotIn("\n", ag_row_lbl.cget("text"))
+                    self.assertEqual(app.collapsed_alert_lbl.cget("text"), "✓ AG (App): Quick Git Question")
                 finally:
                     app.quit_app()
                     del app

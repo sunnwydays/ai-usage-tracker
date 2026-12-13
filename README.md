@@ -57,11 +57,10 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
   - **Codex (VS Code & CLI):** `Windows Notify Calendar.wav`
   - **Antigravity (Standalone App & VS Code Extension):** `Windows Notify Email.wav`
   - **Needs Input / Permission (any provider):** `Windows Notify System Generic.wav`
-- **HUD Indicators:** Shows `✓ DONE`, `! INPUT`, or `● Working` pills on each provider card, emerald/amber card stripe and outer HUD border highlights, clickable per-tab rows (tagged `(App)` or `(VS Code)` for Antigravity), and a unified alert strip when the overlay is collapsed (`▾`).
-- **Auto-Clear & Focus Dismissal:**
-  - Clears immediately when you submit a follow-up prompt in that tab/chat.
-  - Auto-expires after **30 minutes** (`notify_ttl_minutes: 30` in `data/config.json`).
-  - **Window focus auto-dismissal:** Switching to `Antigravity.exe` clears Antigravity App alerts; switching to a VS Code window clears only alerts whose project or parent folder matches that window's open workspace folder (opening a different folder leaves unrelated alerts visible, with an away-from-desk idle guard).
+- **HUD Indicators, Chat Titles & Click-to-Focus:** Shows `✓ DONE`, `! INPUT`, or `● Working` pills on each provider card, emerald/amber card stripe and outer HUD border highlights, clickable per-tab rows (with chat titles from Claude Code JSONL `custom-title`/`ai-title`, Codex `session_index.jsonl`/`state_*.sqlite`, and Antigravity `conversation_summaries.db`, plus `(App)` / `(VS Code)` tags for Antigravity), and a unified alert strip when the overlay is collapsed (`▾`). Clicking an alert row, status pill, or collapsed alert strip brings that task's window into focus and dismisses the notification (clicking `✕` dismisses without switching windows).
+- **Auto-Clear & Optional Focus Dismissal:**
+  - By default, notifications stay visible until you click them (or click `✕`), submit a follow-up prompt in that tab/chat, or **30 minutes** pass (`notify_ttl_minutes: 30` in `data/config.json`).
+  - **Window focus auto-dismissal (opt-in, off by default):** Toggle **Auto-dismiss on window focus** in `⚙` (`notify_auto_dismiss_on_focus: false` in `data/config.json`) to automatically clear alerts when you switch to `Antigravity.exe` or the matching VS Code workspace window (with an away-from-desk idle guard; disabled by default so there is zero background window polling).
 - **Zero Double-Play & Subagent Filtering:** `_overlay.json` coordinates sound playback so the overlay plays chimes via `winsound` while running and hooks (`~/.claude/hooks/claude-notify.mjs`, wired in `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json`) fall back to a hidden PowerShell player only when the overlay is closed. Headless/delegated runs (`claude -p`, `codex exec`, `STEER_AGENT_ID`, `[steer:...]`) and Antigravity subagents (`conversation_summaries.db`) are filtered out automatically.
 
 ## Overlay Controls
@@ -71,7 +70,7 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
   - `✦` — Toggle the **Usage Advisor** card.
   - `↻` — Sync logs immediately.
   - `📌` — Toggle Always on Top.
-  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Start with Windows**, and **Snap Corner**.
+  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Auto-dismiss on window focus**, **Start with Windows**, and **Snap Corner**.
   - `▾` / `▴` — Collapse / expand down to just the 44px header bar (plus a compact alert strip when notifications are active).
   - `✕` — Hide to taskbar tray (`Esc` also hides; left-click tray icon toggles back).
 - **Move / Snap:** Drag the header bar anywhere; double-click the header (or click **Snap Corner** in `⚙`) to dock above the bottom-right taskbar.

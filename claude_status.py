@@ -79,6 +79,30 @@ def _default_ag_db_paths() -> tuple[Path, ...]:
     )
 
 
+def _default_claude_projects_dir() -> Path:
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    return home / ".claude" / "projects"
+
+
+def _default_codex_dir() -> Path:
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    return home / ".codex"
+
+
+_CLAUDE_SESSION_PATH_CACHE: dict[tuple[str, str], Path] = {}
+_CLAUDE_TITLE_CACHE: dict[str, tuple[int, int, str]] = {}
+_CODEX_INDEX_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_CODEX_DB_TITLE_CACHE: dict[tuple[str, str], tuple[int, int, str]] = {}
+
+_BOILERPLATE_PROMPT_PREFIXES = (
+    "<",
+    "[request interrupted",
+    "[image:",
+    "role: you are",
+    "[steer:",
+)
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -86,13 +110,328 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
-def _truncate_title(title: str, max_len: int = 24) -> str:
+def truncate_title(title: str, max_len: int = 24) -> str:
+    """Collapse whitespace and truncate a chat title with an ellipsis."""
     clean = " ".join(str(title or "").split())
     if not clean:
         return ""
     if len(clean) <= max_len:
         return clean
     return clean[: max_len - 1] + "…"
+
+
+_truncate_title = truncate_title
+
+
+def is_distinct_chat_title(title: str, project: str) -> bool:
+    """Return True if a chat title carries extra info beyond the project label."""
+    title_clean = " ".join(str(title or "").split()).lower()
+    if not title_clean:
+        return False
+    proj_clean = " ".join(str(project or "").split()).lower()
+    if not proj_clean:
+        return True
+    if title_clean == proj_clean:
+        return False
+    if proj_clean.endswith("…"):
+        prefix = proj_clean[:-1].strip()
+        if prefix and title_clean.startswith(prefix):
+            return False
+    return True
+
+
+def _clean_prompt_snippet(text: str, max_len: int = 60) -> str:
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    low = clean.lower()
+    if any(low.startswith(p) for p in _BOILERPLATE_PROMPT_PREFIXES):
+        return ""
+    return truncate_title(clean, max_len)
+
+
+def _extract_claude_jsonl_title(jsonl_path: Path) -> str:
+    try:
+        st = jsonl_path.stat()
+    except OSError:
+        return ""
+
+    cache_key = str(jsonl_path)
+    cached = _CLAUDE_TITLE_CACHE.get(cache_key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    custom_title = ""
+    ai_title = ""
+    summary = ""
+    first_user = ""
+
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if (
+                    '"custom-title"' not in line
+                    and '"ai-title"' not in line
+                    and '"summary"' not in line
+                    and (first_user or '"user"' not in line)
+                ):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                rec_type = obj.get("type")
+                if rec_type == "custom-title":
+                    val = str(obj.get("customTitle") or obj.get("title") or "").strip()
+                    if val:
+                        custom_title = val
+                elif rec_type == "ai-title":
+                    val = str(obj.get("aiTitle") or obj.get("title") or "").strip()
+                    if val:
+                        ai_title = val
+                elif rec_type == "summary":
+                    val = str(obj.get("summary") or "").strip()
+                    if val:
+                        summary = val
+                elif rec_type == "user" and not first_user:
+                    msg = obj.get("message")
+                    if isinstance(msg, dict):
+                        content = msg.get("content")
+                        if isinstance(content, list):
+                            text = " ".join(
+                                str(b.get("text") or "")
+                                for b in content
+                                if isinstance(b, dict) and b.get("type") == "text"
+                            )
+                        elif isinstance(content, str):
+                            text = content
+                        else:
+                            text = ""
+                        snippet = _clean_prompt_snippet(text)
+                        if snippet:
+                            first_user = snippet
+    except OSError:
+        return ""
+
+    title = " ".join((custom_title or ai_title or summary or first_user).split())
+    _CLAUDE_TITLE_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, title)
+    return title
+
+
+def _find_claude_session_jsonl(claude_projects_dir: Path, session_id: str, cwd: str) -> Path | None:
+    if not session_id or not claude_projects_dir.exists():
+        return None
+    cache_key = (str(claude_projects_dir), session_id)
+    cached = _CLAUDE_SESSION_PATH_CACHE.get(cache_key)
+    if cached is not None and cached.exists():
+        return cached
+
+    if cwd:
+        encoded = re.sub(r"[^a-zA-Z0-9-]", "-", cwd)
+        candidate = claude_projects_dir / encoded / f"{session_id}.jsonl"
+        if candidate.is_file():
+            _CLAUDE_SESSION_PATH_CACHE[cache_key] = candidate
+            return candidate
+
+    try:
+        for sub in claude_projects_dir.iterdir():
+            if not sub.is_dir():
+                continue
+            candidate = sub / f"{session_id}.jsonl"
+            if candidate.is_file():
+                _CLAUDE_SESSION_PATH_CACHE[cache_key] = candidate
+                return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _enrich_claude_titles(
+    sessions: list[dict[str, Any]],
+    claude_projects_dir: Path,
+) -> list[dict[str, Any]]:
+    if not claude_projects_dir.exists():
+        return sessions
+    out: list[dict[str, Any]] = []
+    for s in sessions:
+        if (
+            s.get("provider") == "claude_code"
+            and s.get("status") in ("done", "needs_input")
+            and not s.get("title")
+        ):
+            fp = _find_claude_session_jsonl(
+                claude_projects_dir,
+                str(s.get("session_id") or ""),
+                str(s.get("cwd") or ""),
+            )
+            if fp is not None:
+                title = _extract_claude_jsonl_title(fp)
+                if title:
+                    s = dict(s)
+                    s["title"] = title
+        out.append(s)
+    return out
+
+
+def _read_codex_session_index(index_path: Path) -> dict[str, str]:
+    try:
+        st = index_path.stat()
+    except OSError:
+        return {}
+    key = str(index_path)
+    cached = _CODEX_INDEX_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+
+    mapping: dict[str, str] = {}
+    try:
+        with index_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    tid = str(obj.get("id") or "").strip()
+                    tname = " ".join(str(obj.get("thread_name") or "").split())
+                    if tid and tname:
+                        mapping[tid] = tname
+    except OSError:
+        return {}
+
+    _CODEX_INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, mapping)
+    return mapping
+
+
+def _enrich_codex_titles(
+    sessions: list[dict[str, Any]],
+    codex_dir: Path,
+) -> list[dict[str, Any]]:
+    if not codex_dir.exists():
+        return sessions
+
+    target_ids: list[str] = []
+    for s in sessions:
+        if (
+            s.get("provider") == "codex"
+            and s.get("status") in ("done", "needs_input")
+            and not s.get("title")
+        ):
+            sid = str(s.get("session_id") or "")
+            tid = sid[6:] if sid.startswith("codex:") else sid
+            if tid:
+                target_ids.append(tid)
+
+    if not target_ids:
+        return sessions
+
+    resolved: dict[str, str] = {}
+    index_path = codex_dir / "session_index.jsonl"
+    if index_path.exists():
+        idx_map = _read_codex_session_index(index_path)
+        for tid in target_ids:
+            if tid in idx_map:
+                resolved[tid] = idx_map[tid]
+
+    remaining = [tid for tid in dict.fromkeys(target_ids) if tid not in resolved]
+    if remaining:
+        db_files: list[tuple[int, int, Path]] = []
+        try:
+            for p in codex_dir.glob("state_*.sqlite"):
+                try:
+                    st = p.stat()
+                    db_files.append((st.st_mtime_ns, st.st_size, p))
+                except OSError:
+                    continue
+        except OSError:
+            db_files = []
+        db_files.sort(key=lambda item: item[0], reverse=True)
+
+        for mtime_ns, size, db_path in db_files:
+            if not remaining:
+                break
+            db_key_str = str(db_path)
+            uncached: list[str] = []
+            for tid in remaining:
+                c_entry = _CODEX_DB_TITLE_CACHE.get((db_key_str, tid))
+                if c_entry and c_entry[0] == mtime_ns and c_entry[1] == size:
+                    if c_entry[2]:
+                        resolved[tid] = c_entry[2]
+                else:
+                    uncached.append(tid)
+
+            if uncached:
+                try:
+                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+                except (sqlite3.Error, OSError):
+                    continue
+                try:
+                    placeholders = ",".join("?" for _ in uncached)
+                    found_rows: dict[str, str] = {}
+                    rows: list[tuple[Any, ...]] = []
+                    try:
+                        rows = conn.execute(
+                            f"SELECT id, name, title, first_user_message FROM threads WHERE id IN ({placeholders})",
+                            uncached,
+                        ).fetchall()
+                        for r_id, r_name, r_title, r_first in rows:
+                            val = (
+                                " ".join(str(r_name or "").split())
+                                or " ".join(str(r_title or "").split())
+                                or _clean_prompt_snippet(str(r_first or ""))
+                            )
+                            if r_id:
+                                found_rows[str(r_id)] = val
+                    except sqlite3.Error:
+                        try:
+                            rows = conn.execute(
+                                f"SELECT id, title, first_user_message FROM threads WHERE id IN ({placeholders})",
+                                uncached,
+                            ).fetchall()
+                            for r_id, r_title, r_first in rows:
+                                val = (
+                                    " ".join(str(r_title or "").split())
+                                    or _clean_prompt_snippet(str(r_first or ""))
+                                )
+                                if r_id:
+                                    found_rows[str(r_id)] = val
+                        except sqlite3.Error:
+                            pass
+
+                    for tid in uncached:
+                        val = found_rows.get(tid, "")
+                        _CODEX_DB_TITLE_CACHE[(db_key_str, tid)] = (mtime_ns, size, val)
+                        if val:
+                            resolved[tid] = val
+                finally:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+            remaining = [tid for tid in remaining if tid not in resolved]
+
+    if not resolved:
+        return sessions
+
+    out: list[dict[str, Any]] = []
+    for s in sessions:
+        if (
+            s.get("provider") == "codex"
+            and s.get("status") in ("done", "needs_input")
+            and not s.get("title")
+        ):
+            sid = str(s.get("session_id") or "")
+            tid = sid[6:] if sid.startswith("codex:") else sid
+            if tid in resolved:
+                s = dict(s)
+                s["title"] = resolved[tid]
+        out.append(s)
+    return out
 
 
 def _filter_and_enrich_ag_sessions(
@@ -164,11 +503,13 @@ def _filter_and_enrich_ag_sessions(
             cid = s.get("conversation_id") or ""
             if cid and cid in subagent_ids:
                 continue
-            if cid and s["project"] == "Antigravity" and cid in titles:
-                short_title = _truncate_title(titles[cid], 24)
-                if short_title:
-                    s = dict(s)
-                    s["project"] = short_title
+            if cid and cid in titles:
+                s = dict(s)
+                s["title"] = titles[cid]
+                if s["project"] == "Antigravity":
+                    short_title = _truncate_title(titles[cid], 24)
+                    if short_title:
+                        s["project"] = short_title
         filtered.append(s)
     return filtered
 
@@ -179,6 +520,8 @@ def read_claude_sessions(
     done_ttl_sec: int = 30 * 60,
     working_ttl_sec: int = 2 * 3600,
     ag_db_paths: list[Path] | tuple[Path, ...] | None = None,
+    claude_projects_dir: Path | None = None,
+    codex_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Read non-stale AI session status records sorted by alert priority."""
     root = Path(status_dir) if status_dir is not None else default_status_dir()
@@ -246,6 +589,7 @@ def read_claude_sessions(
                 "conversation_id": conv_id,
                 "cwd": cwd,
                 "project": project,
+                "title": str(raw.get("title") or "").strip(),
                 "status": status,
                 "event": str(raw.get("event") or ""),
                 "message": message,
@@ -255,11 +599,25 @@ def read_claude_sessions(
             }
         )
 
+    is_default_status_dir = status_dir is None or Path(status_dir) == default_status_dir()
+
     use_ag_dbs = ag_db_paths
-    if use_ag_dbs is None and (status_dir is None or Path(status_dir) == default_status_dir()):
+    if use_ag_dbs is None and is_default_status_dir:
         use_ag_dbs = _default_ag_db_paths()
     if use_ag_dbs is not None:
         sessions = _filter_and_enrich_ag_sessions(sessions, use_ag_dbs)
+
+    use_claude_dir = claude_projects_dir
+    if use_claude_dir is None and is_default_status_dir:
+        use_claude_dir = _default_claude_projects_dir()
+    if use_claude_dir is not None:
+        sessions = _enrich_claude_titles(sessions, Path(use_claude_dir))
+
+    use_codex_dir = codex_dir
+    if use_codex_dir is None and is_default_status_dir:
+        use_codex_dir = _default_codex_dir()
+    if use_codex_dir is not None:
+        sessions = _enrich_codex_titles(sessions, Path(use_codex_dir))
 
     sessions.sort(key=lambda s: (_STATUS_PRIORITY.get(s["status"], 99), -s["updated_at_ms"]))
     return sessions
@@ -283,6 +641,13 @@ def _format_project_list(items: list[dict[str, Any]]) -> str:
     if extra > 0:
         text += f" +{extra}"
     return text
+
+
+def _append_collapsed_title(base_text: str, session: dict[str, Any], max_len: int = 38) -> str:
+    title = str(session.get("title") or "").strip()
+    if is_distinct_chat_title(title, str(session.get("project") or "")):
+        return f"{base_text}\n{truncate_title(title, max_len)}"
+    return base_text
 
 
 def summarize_claude_alerts(
@@ -329,14 +694,14 @@ def summarize_claude_alerts(
         tooltip_prefix = f"[! {len(needs_input)} Input, ✓ {len(done)} Done] "
     elif needs_input:
         if len(needs_input) == 1:
-            collapsed_text = f"! Input: {needs_input[0]['project']}"
+            collapsed_text = _append_collapsed_title(f"! Input: {needs_input[0]['project']}", needs_input[0])
             tooltip_prefix = f"[! Input: {needs_input[0]['project']}] "
         else:
             collapsed_text = f"! {len(needs_input)} Input: {_format_project_list(needs_input)}"
             tooltip_prefix = f"[! {len(needs_input)} Input] "
     elif done:
         if len(done) == 1:
-            collapsed_text = f"✓ Done: {done[0]['project']}"
+            collapsed_text = _append_collapsed_title(f"✓ Done: {done[0]['project']}", done[0])
             tooltip_prefix = f"[✓ Done: {done[0]['project']}] "
         else:
             collapsed_text = f"✓ {len(done)} Done: {_format_project_list(done)}"
@@ -382,10 +747,10 @@ def summarize_provider_alerts(
                 else:
                     tag = short
                 if s["status"] == "needs_input":
-                    overall["collapsed_text"] = f"! {tag}: {s['project']}"
+                    overall["collapsed_text"] = _append_collapsed_title(f"! {tag}: {s['project']}", s)
                     overall["tooltip_prefix"] = f"[! {tag}: {s['project']}] "
                 else:
-                    overall["collapsed_text"] = f"✓ {tag}: {s['project']}"
+                    overall["collapsed_text"] = _append_collapsed_title(f"✓ {tag}: {s['project']}", s)
                     overall["tooltip_prefix"] = f"[✓ {tag}: {s['project']}] "
             else:
                 labels: list[str] = []
@@ -585,18 +950,39 @@ def get_last_input_epoch_ms() -> int | None:
         return None
 
 
+_VSCODE_EXES = frozenset({"code.exe", "code - insiders.exe"})
+_ALT_EDITOR_EXES = frozenset({"cursor.exe", "windsurf.exe"})
+_TERMINAL_EXES = frozenset(
+    {
+        "windowsterminal.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "mintty.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "conemu64.exe",
+        "conemu.exe",
+        "hyper.exe",
+    }
+)
+_GENERIC_PROJECTS = frozenset({"", "claude", "codex", "antigravity"})
+
 _VSCODE_SUFFIX_RE = re.compile(
     r"\s+-\s+Visual Studio Code(?:\s+-\s+Insiders)?\s*$",
     re.IGNORECASE,
 )
+_ALT_EDITOR_SUFFIX_RE = re.compile(
+    r"\s+-\s+(?:Cursor|Windsurf)\s*$",
+    re.IGNORECASE,
+)
 
 
-def extract_vscode_workspace_name(title: str) -> str | None:
-    """Extract the open workspace/folder name from a VS Code window title."""
+def _strip_editor_title_suffix(title: str, suffix_re: re.Pattern[str]) -> str | None:
     s = str(title or "").strip()
-    if not s or not _VSCODE_SUFFIX_RE.search(s):
+    if not s or not suffix_re.search(s):
         return None
-    rest = _VSCODE_SUFFIX_RE.sub("", s).strip()
+    rest = suffix_re.sub("", s).strip()
     if not rest:
         return None
     seg = rest.rsplit(" - ", 1)[-1].strip()
@@ -607,6 +993,21 @@ def extract_vscode_workspace_name(title: str) -> str | None:
         if seg == prev:
             break
     return seg or None
+
+
+def extract_vscode_workspace_name(title: str) -> str | None:
+    """Extract the open workspace/folder name from a VS Code window title."""
+    return _strip_editor_title_suffix(title, _VSCODE_SUFFIX_RE)
+
+
+def extract_editor_workspace_name(title: str, exe_name: str) -> str | None:
+    """Extract workspace/folder name from VS Code, Cursor, or Windsurf window titles."""
+    exe = str(exe_name or "").strip().lower()
+    if exe in _VSCODE_EXES:
+        return extract_vscode_workspace_name(title)
+    if exe in _ALT_EDITOR_EXES:
+        return _strip_editor_title_suffix(title, _ALT_EDITOR_SUFFIX_RE)
+    return None
 
 
 def does_vscode_workspace_match_session(workspace_name: str, session: dict[str, Any]) -> bool:
@@ -667,3 +1068,332 @@ def find_alerts_dismissed_by_focus(
             if vs_ws is not None and does_vscode_workspace_match_session(vs_ws, s):
                 matched.append(s)
     return matched
+
+
+def _score_antigravity_title_match(win_title: str, candidate: str) -> int:
+    win_clean = " ".join(str(win_title or "").split()).lower()
+    cand_clean = " ".join(str(candidate or "").split()).lower()
+    if not win_clean or not cand_clean:
+        return 0
+    if win_clean == cand_clean:
+        return 100
+    win_prefix = win_clean.rstrip(".").rstrip("…").strip()
+    cand_prefix = cand_clean.rstrip(".").rstrip("…").strip()
+    if (len(win_prefix) >= 6 and cand_clean.startswith(win_prefix)) or (
+        len(cand_prefix) >= 6 and win_clean.startswith(cand_prefix)
+    ):
+        return 90
+    if len(cand_clean) >= 3 and cand_clean in win_clean:
+        return 70
+    return 0
+
+
+def _title_contains_token(title: str, token: str) -> bool:
+    low_title = str(title or "").lower()
+    tok = str(token or "").strip().lower()
+    if not low_title or len(tok) < 2:
+        return False
+    if "\\" in tok or "/" in tok:
+        return tok in low_title
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", low_title))
+
+
+def enumerate_top_level_windows() -> list[dict[str, Any]]:
+    """Return visible top-level Windows in Z-order with hwnd, pid, exe_name, title, minimized."""
+    if sys.platform != "win32":
+        return []
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        pid_exe_cache: dict[int, str] = {}
+        windows: list[dict[str, Any]] = []
+
+        def _enum_cb(hwnd: wintypes.HWND, _lparam: wintypes.LPARAM) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+            if not title:
+                return True
+
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pid_val = int(pid.value)
+            exe_name = pid_exe_cache.get(pid_val)
+            if exe_name is None:
+                exe_name = ""
+                if pid_val:
+                    proc_handle = kernel32.OpenProcess(0x1000, False, pid_val)
+                    if proc_handle:
+                        try:
+                            exe_buf = ctypes.create_unicode_buffer(512)
+                            size = wintypes.DWORD(512)
+                            if kernel32.QueryFullProcessImageNameW(proc_handle, 0, exe_buf, ctypes.byref(size)):
+                                exe_name = os.path.basename(exe_buf.value).lower()
+                        finally:
+                            kernel32.CloseHandle(proc_handle)
+                pid_exe_cache[pid_val] = exe_name
+
+            windows.append(
+                {
+                    "hwnd": int(hwnd),
+                    "pid": pid_val,
+                    "exe_name": exe_name,
+                    "title": title,
+                    "minimized": bool(user32.IsIconic(hwnd)),
+                }
+            )
+            return True
+
+        cb_ref = WNDENUMPROC(_enum_cb)
+        user32.EnumWindows(cb_ref, 0)
+        return windows
+    except Exception:
+        return []
+
+
+def find_window_for_session(
+    session: dict[str, Any],
+    windows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Select the best matching window for a session notification from an enumerated list."""
+    if not session or not windows:
+        return None
+
+    provider = str(session.get("provider") or "claude_code")
+    source = str(session.get("source") or "")
+    project = str(session.get("project") or "").strip()
+    cwd = str(session.get("cwd") or "").strip()
+    ag_title = str(session.get("title") or "").strip()
+    has_specific_project = bool(project and project.lower() not in _GENERIC_PROJECTS)
+
+    best_score = 0
+    best_win: dict[str, Any] | None = None
+
+    for w in windows:
+        if not w.get("hwnd"):
+            continue
+        exe = str(w.get("exe_name") or "").strip().lower()
+        title = str(w.get("title") or "")
+        score = 0
+
+        if provider.startswith("antigravity_") and source not in ("VS Code", "CLI"):
+            if exe == "antigravity.exe":
+                if ag_title:
+                    score = max(score, _score_antigravity_title_match(title, ag_title))
+                if has_specific_project:
+                    score = max(score, _score_antigravity_title_match(title, project))
+                if score == 0:
+                    score = 40
+
+        elif provider.startswith("antigravity_") and source == "VS Code":
+            if exe in _VSCODE_EXES:
+                ws = extract_vscode_workspace_name(title)
+                if ws:
+                    if has_specific_project and ws.lower() == project.lower():
+                        score = 100
+                    elif does_vscode_workspace_match_session(ws, session):
+                        score = 85
+                elif has_specific_project and _title_contains_token(title, project):
+                    score = 60
+                if score == 0 and not has_specific_project and not cwd:
+                    score = 30
+
+        elif provider.startswith("antigravity_") and source == "CLI":
+            if exe in _TERMINAL_EXES:
+                if (has_specific_project and _title_contains_token(title, project)) or (
+                    cwd and cwd.lower() in title.lower()
+                ):
+                    score = 90
+                elif _title_contains_token(title, "antigravity") or _title_contains_token(title, "agy"):
+                    score = 70
+                else:
+                    score = 25
+            elif exe in _VSCODE_EXES:
+                ws = extract_vscode_workspace_name(title)
+                if ws and does_vscode_workspace_match_session(ws, session):
+                    score = 85
+
+        elif provider in ("claude_code", "codex"):
+            kw = "claude" if provider == "claude_code" else "codex"
+            if exe in _VSCODE_EXES:
+                ws = extract_vscode_workspace_name(title)
+                if ws:
+                    if has_specific_project and ws.lower() == project.lower():
+                        score = 100 + (5 if _title_contains_token(title, kw) else 0)
+                    elif does_vscode_workspace_match_session(ws, session):
+                        score = 85 + (5 if _title_contains_token(title, kw) else 0)
+                elif not has_specific_project and not cwd:
+                    score = 45 if _title_contains_token(title, kw) else 25
+            elif exe in _ALT_EDITOR_EXES:
+                ws = extract_editor_workspace_name(title, exe)
+                if ws:
+                    if has_specific_project and ws.lower() == project.lower():
+                        score = 95 + (5 if _title_contains_token(title, kw) else 0)
+                    elif does_vscode_workspace_match_session(ws, session):
+                        score = 80 + (5 if _title_contains_token(title, kw) else 0)
+            elif exe in _TERMINAL_EXES:
+                if (has_specific_project and _title_contains_token(title, project)) or (
+                    cwd and cwd.lower() in title.lower()
+                ):
+                    score = 90 + (5 if _title_contains_token(title, kw) else 0)
+                elif _title_contains_token(title, kw):
+                    score = 65
+                elif not has_specific_project and not cwd:
+                    score = 20
+            elif provider == "claude_code" and exe == "claude.exe":
+                score = 50
+            elif provider == "codex" and exe == "codex.exe":
+                score = 95 if has_specific_project and _title_contains_token(title, project) else 45
+
+        if score > best_score:
+            best_score = score
+            best_win = w
+
+    return best_win
+
+
+def bring_window_to_front(hwnd: int) -> bool:
+    """Restore if minimized and focus a top-level Windows HWND."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        target = wintypes.HWND(int(hwnd))
+        if not user32.IsWindow(target):
+            return False
+
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, 9)  # SW_RESTORE
+
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        user32.BringWindowToTop(target)
+        fg_ok = bool(user32.SetForegroundWindow(target))
+        if int(user32.GetForegroundWindow() or 0) == int(hwnd):
+            return True
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        target_tid = int(user32.GetWindowThreadProcessId(target, None))
+
+        attached_tids: list[int] = []
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                if user32.AttachThreadInput(cur_tid, fg_tid, True):
+                    attached_tids.append(fg_tid)
+            if target_tid and target_tid not in (cur_tid, fg_tid):
+                if user32.AttachThreadInput(cur_tid, target_tid, True):
+                    attached_tids.append(target_tid)
+
+            user32.BringWindowToTop(target)
+            user32.ShowWindow(target, 5)  # SW_SHOW
+            fg_ok = bool(user32.SetForegroundWindow(target)) or fg_ok
+        finally:
+            for tid in attached_tids:
+                user32.AttachThreadInput(cur_tid, tid, False)
+
+        if int(user32.GetForegroundWindow() or 0) != int(hwnd):
+            GWL_EXSTYLE = -20
+            WS_EX_TOPMOST = 0x0008
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+            HWND_TOPMOST = wintypes.HWND(-1)
+            HWND_NOTOPMOST = wintypes.HWND(-2)
+
+            was_topmost = bool(user32.GetWindowLongW(target, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            user32.SetWindowPos(target, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
+            if not was_topmost:
+                user32.SetWindowPos(
+                    target,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                )
+            fg_ok = bool(user32.SetForegroundWindow(target)) or fg_ok
+
+        return int(user32.GetForegroundWindow() or 0) == int(hwnd) or fg_ok
+    except Exception:
+        return False
+
+
+def focus_session_window(
+    session: dict[str, Any],
+    windows: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Find and bring into focus the window corresponding to a session alert."""
+    win_list = windows if windows is not None else enumerate_top_level_windows()
+    target = find_window_for_session(session, win_list)
+    if not target:
+        return False
+    return bring_window_to_front(int(target["hwnd"]))
