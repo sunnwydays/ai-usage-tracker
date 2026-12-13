@@ -81,6 +81,13 @@ DEFAULT_LIMITS: dict[str, dict[str, int]] = {
     "antigravity_partner": {"5h": 1_219_500, "7d": 2_438_900},
 }
 
+DEFAULT_DAILY_TANK_WEIGHTS: dict[str, float] = {
+    "claude_code": 0.30,
+    "codex": 0.30,
+    "antigravity_gemini": 0.30,
+    "antigravity_partner": 0.10,
+}
+
 DEFAULT_RESET_ANCHORS: dict[str, dict[str, Any]] = {
     "claude_code": {
         "5h": None,
@@ -126,6 +133,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "antigravity_gemini": 0,
         "antigravity_partner": 0,
     },
+    "daily_tank_weights": copy.deepcopy(DEFAULT_DAILY_TANK_WEIGHTS),
 }
 
 

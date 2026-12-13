@@ -526,6 +526,91 @@ class TestParsersAndDB(unittest.TestCase):
         self.assertEqual(adv4["spend_first"], "None — wait for reset")
         self.assertIn("exhausted", adv4["split_line"])
 
+    def test_overlay_pace_tick_and_min_width_helpers(self) -> None:
+        from overlay import compute_scaled_min_width, compute_week_left_pct
+
+        now = 1_800_000_000
+        self.assertIsNone(compute_week_left_pct(None, now))
+        self.assertIsNone(compute_week_left_pct(now - 10, now))
+        self.assertIsNone(compute_week_left_pct(now, now))
+        self.assertAlmostEqual(compute_week_left_pct(now + int(3.5 * 86400), now), 50.0)
+        self.assertAlmostEqual(compute_week_left_pct(now + 10 * 86400, now), 100.0)
+
+        self.assertEqual(compute_scaled_min_width(360, 96.0 / 72.0, 300), 360)
+        self.assertEqual(compute_scaled_min_width(360, 144.0 / 72.0, 400), 540)
+        self.assertEqual(compute_scaled_min_width(360, 96.0 / 72.0, 420), 420)
+
+    def test_compute_daily_tank(self) -> None:
+        from advisor import compute_daily_tank
+
+        now = 1_800_000_000
+
+        def make_pools(rem_7d: float, days_left: float | None) -> dict[str, dict]:
+            rst = None if days_left is None else now + int(round(days_left * 86400))
+            return {
+                "claude_code": {"rem_7d": rem_7d, "resets_7d_at": rst},
+                "codex": {"rem_7d": rem_7d, "resets_7d_at": rst},
+                "antigravity_gemini": {"rem_7d": rem_7d, "resets_7d_at": rst},
+                "antigravity_partner": {"rem_7d": rem_7d, "resets_7d_at": rst},
+            }
+
+        # 1. Start of Day 3 (5.0 days left), 2/7 used -> 100% tank left
+        t1 = compute_daily_tank(make_pools(500.0 / 7.0, 5.0), now_ts=now)
+        self.assertAlmostEqual(t1["tank_pct"], 100.0, places=3)
+        self.assertAlmostEqual(t1["bar_pct"], 100.0, places=3)
+        self.assertEqual(t1["status"], "healthy")
+        self.assertEqual(t1["status_text"], "100% left")
+
+        # 2. Half of Day 3 spent -> 50% tank left
+        t2 = compute_daily_tank(make_pools(450.0 / 7.0, 5.0), now_ts=now)
+        self.assertAlmostEqual(t2["tank_pct"], 50.0, places=3)
+        self.assertEqual(t2["status"], "healthy")
+
+        # 3. Full Day 3 target spent -> 0% on pace
+        t3 = compute_daily_tank(make_pools(400.0 / 7.0, 5.0), now_ts=now)
+        self.assertAlmostEqual(t3["tank_pct"], 0.0, places=3)
+        self.assertEqual(t3["status"], "on_pace")
+        self.assertEqual(t3["status_text"], "0% · on pace")
+
+        # 4. Day 2 overspend (5.8 days left, 50% remaining = 50% used) -> -150% tank
+        t4 = compute_daily_tank(make_pools(50.0, 5.8), now_ts=now)
+        self.assertAlmostEqual(t4["tank_pct"], -150.0, places=2)
+        self.assertEqual(t4["bar_pct"], 0.0)
+        self.assertEqual(t4["status"], "slow_down")
+        self.assertEqual(t4["status_text"], "0% · slow down")
+
+        # 5. Under-spending / surplus (Day 3, 90% remaining) -> surplus
+        t5 = compute_daily_tank(make_pools(90.0, 5.0), now_ts=now)
+        self.assertGreater(t5["tank_pct"], 105.0)
+        self.assertEqual(t5["bar_pct"], 100.0)
+        self.assertEqual(t5["status"], "surplus")
+        self.assertIn("spend more", t5["status_text"])
+
+        # 6. Staggered pools with antigravity_partner weight=0 normalizes remaining 3
+        staggered = {
+            "claude_code": {"rem_7d": 500.0 / 7.0, "resets_7d_at": now + 5 * 86400},
+            "codex": {"rem_7d": 500.0 / 7.0, "resets_7d_at": now + 5 * 86400},
+            "antigravity_gemini": {"rem_7d": 500.0 / 7.0, "resets_7d_at": now + 5 * 86400},
+            "antigravity_partner": {"rem_7d": 0.0, "resets_7d_at": now + 6 * 86400},
+        }
+        t6 = compute_daily_tank(
+            staggered,
+            now_ts=now,
+            weights={
+                "claude_code": 0.30,
+                "codex": 0.30,
+                "antigravity_gemini": 0.30,
+                "antigravity_partner": 0.0,
+            },
+        )
+        self.assertAlmostEqual(t6["tank_pct"], 100.0, places=3)
+        self.assertEqual(t6["status"], "healthy")
+
+        # 7. resets_7d_at is None defaults safely to Day 1 (100% tank at 100% remaining)
+        t7 = compute_daily_tank(make_pools(100.0, None), now_ts=now)
+        self.assertAlmostEqual(t7["tank_pct"], 100.0, places=3)
+        self.assertEqual(t7["status"], "healthy")
+
 
 if __name__ == "__main__":
     unittest.main()

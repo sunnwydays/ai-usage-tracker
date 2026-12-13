@@ -158,3 +158,98 @@ def compute_advice(
         "watch_out": watch_out,
         "split_line": split_line,
     }
+
+
+_DEFAULT_DAILY_TANK_WEIGHTS: dict[str, float] = {
+    "claude_code": 0.30,
+    "codex": 0.30,
+    "antigravity_gemini": 0.30,
+    "antigravity_partner": 0.10,
+}
+
+
+def compute_daily_tank(
+    pools: dict[str, dict[str, Any]],
+    now_ts: int,
+    weights: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Compute aggregated daily budget countdown ('Today's Tank') across staggered 7d pools."""
+    if not pools:
+        return {
+            "tank_pct": 0.0,
+            "bar_pct": 0.0,
+            "used_pct": 0.0,
+            "pace_pct": 0.0,
+            "status": "on_pace",
+            "status_text": "0% · on pace",
+        }
+
+    w_src = weights if weights is not None else _DEFAULT_DAILY_TANK_WEIGHTS
+    raw_active: dict[str, float] = {}
+    for key in pools:
+        if key in w_src:
+            try:
+                w_val = float(w_src[key])
+            except (TypeError, ValueError):
+                w_val = 0.0
+            if w_val > 0.0:
+                raw_active[key] = w_val
+
+    if not raw_active:
+        raw_active = {key: 1.0 for key in pools}
+
+    total_w = sum(raw_active.values())
+    norm_weights = {key: w / total_w for key, w in raw_active.items()}
+
+    daily_share = 100.0 / 7.0
+    overall_used_pct = 0.0
+    overall_elapsed_pct = 0.0
+    overall_tank_pct = 0.0
+
+    for key, norm_w in norm_weights.items():
+        info = pools[key]
+        rem_7d = max(0.0, min(100.0, float(info.get("rem_7d", 100.0))))
+        used_7d = 100.0 - rem_7d
+        resets_7d_at = info.get("resets_7d_at")
+
+        if resets_7d_at is not None and int(resets_7d_at) > int(now_ts):
+            days_left = min(7.0, max(0.0, (int(resets_7d_at) - int(now_ts)) / 86400.0))
+            days_elapsed = 7.0 - days_left
+            elapsed_pct = (days_elapsed / 7.0) * 100.0
+            day_num = min(7, int(days_elapsed) + 1)
+        else:
+            elapsed_pct = 0.0
+            day_num = 1
+
+        target_used_eod = (day_num / 7.0) * 100.0
+        pool_tank_pct = ((target_used_eod - used_7d) / daily_share) * 100.0
+
+        overall_used_pct += norm_w * used_7d
+        overall_elapsed_pct += norm_w * elapsed_pct
+        overall_tank_pct += norm_w * pool_tank_pct
+
+    bar_pct = max(0.0, min(100.0, overall_tank_pct))
+    if overall_tank_pct > 105.0:
+        status = "surplus"
+        status_text = f"{overall_tank_pct:.0f}% · spend more"
+    elif overall_tank_pct > 35.0:
+        status = "healthy"
+        status_text = f"{overall_tank_pct:.0f}% left"
+    elif overall_tank_pct > 0.5:
+        status = "low"
+        status_text = f"{overall_tank_pct:.0f}% left"
+    elif overall_tank_pct > -10.0:
+        status = "on_pace"
+        status_text = "0% · on pace"
+    else:
+        status = "slow_down"
+        status_text = "0% · slow down"
+
+    return {
+        "tank_pct": overall_tank_pct,
+        "bar_pct": bar_pct,
+        "used_pct": overall_used_pct,
+        "pace_pct": overall_elapsed_pct,
+        "status": status,
+        "status_text": status_text,
+    }

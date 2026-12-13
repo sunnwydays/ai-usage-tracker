@@ -12,9 +12,10 @@ import time
 import tkinter as tk
 from typing import Any
 
-from advisor import compute_advice
+from advisor import compute_advice, compute_daily_tank
 from config import (
     DATA_DIR,
+    DEFAULT_DAILY_TANK_WEIGHTS,
     DEFAULT_LIMITS,
     is_startup_enabled,
     save_config,
@@ -28,6 +29,10 @@ from tray import Win32TrayIcon
 BG_OUTER = "#262C38"
 BG_MAIN = "#0F1117"
 BG_CARD = "#161A22"
+BG_TANK = "#121826"
+BG_TANK_TRACK = "#1E293B"
+BORDER_TANK_DEFAULT = "#263347"
+FG_TANK_KICKER = "#7D8FA8"
 BG_PILL = "#1E2430"
 BG_PILL_ACTIVE = "#2B3344"
 BG_BAR_TRACK = "#232936"
@@ -90,6 +95,23 @@ def fmt_rel_time(ts: int | None, now_ts: int) -> str:
     return f"Synced {diff // 3600}h ago"
 
 
+def compute_week_left_pct(resets_7d_at: int | None, now_ts: int) -> float | None:
+    """Return % of the 7-day window remaining, or None if unknown/expired."""
+    if resets_7d_at is None:
+        return None
+    diff = int(resets_7d_at) - int(now_ts)
+    if diff <= 0:
+        return None
+    return max(0.0, min(100.0, (diff / (7 * 86400)) * 100.0))
+
+
+def compute_scaled_min_width(base_width: int, tk_scaling: float, req_width: int) -> int:
+    """Compute overlay width honoring DPI-scaled minimum width and requested content width."""
+    dpi_factor = max(1.0, float(tk_scaling) / (96.0 / 72.0))
+    min_w = int(round(base_width * dpi_factor))
+    return max(min_w, int(req_width))
+
+
 def get_work_area() -> tuple[int, int, int, int]:
     """Return Windows taskbar-aware work area (left, top, right, bottom)."""
     rect = wintypes.RECT()
@@ -140,7 +162,8 @@ class UsageOverlayApp:
 
         self.tray: Win32TrayIcon | None = None
         self._cards: dict[str, dict[str, Any]] = {}
-        self._bar_state: dict[tk.Canvas, tuple[float, str]] = {}
+        self._bar_state: dict[tk.Canvas, tuple[float, str, float | None]] = {}
+        self._tank_gauge_state: tuple[float, str] = (100.0, ACCENT_CODEX)
 
         self._build_ui()
         self._position_window()
@@ -162,21 +185,21 @@ class UsageOverlayApp:
         self.container = tk.Frame(self.root, bg=BG_MAIN, bd=0, highlightthickness=0)
         self.container.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Header
+        # Header (pack right controls before expanding title so buttons never clip)
         self.header = tk.Frame(self.container, bg=BG_MAIN, cursor="fleur")
         self.header.pack(fill="x", padx=12, pady=(8, 8) if self._collapsed else (10, 8))
 
+        right_hdr = tk.Frame(self.header, bg=BG_MAIN)
+        right_hdr.pack(side="right")
+
         left_hdr = tk.Frame(self.header, bg=BG_MAIN)
-        left_hdr.pack(side="left", fill="x", expand=True)
+        left_hdr.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.status_dot = tk.Label(left_hdr, text="●", font=(FONT_FAMILY, 9), fg=ACCENT_CODEX, bg=BG_MAIN)
         self.status_dot.pack(side="left", padx=(0, 6))
 
         self.title_lbl = tk.Label(left_hdr, text="AI Usage", font=(FONT_FAMILY, 11, "bold"), fg=FG_TEXT, bg=BG_MAIN)
         self.title_lbl.pack(side="left")
-
-        right_hdr = tk.Frame(self.header, bg=BG_MAIN)
-        right_hdr.pack(side="right")
 
         self.btn_advisor = self._make_icon_btn(right_hdr, "✦", self.toggle_advisor)
         self.btn_refresh = self._make_icon_btn(right_hdr, "↻", self.trigger_sync)
@@ -194,10 +217,12 @@ class UsageOverlayApp:
             widget.bind("<ButtonRelease-1>", self._on_drag_end)
             widget.bind("<Double-Button-1>", self._snap_to_corner)
 
-        # Collapsible body wrapping cards, advisor, and settings
+        # Collapsible body wrapping today's tank, cards, advisor, and settings
         self.body_frame = tk.Frame(self.container, bg=BG_MAIN)
         if not self._collapsed:
             self.body_frame.pack(fill="x")
+
+        self._build_daily_tank_card(self.body_frame)
 
         # Cards container
         self.cards_frame = tk.Frame(self.body_frame, bg=BG_MAIN)
@@ -266,12 +291,33 @@ class UsageOverlayApp:
         self.adv_first_lbl = self._make_advisor_row(body, "Use first:", FG_TEXT, bold=True)
         self.adv_split_lbl = self._make_advisor_row(body, "Split:", FG_MUTED, bold=False)
 
+    def _tk_scaling(self) -> float:
+        try:
+            return float(self.root.tk.call("tk", "scaling"))
+        except Exception:
+            return 96.0 / 72.0
+
+    def _dpi_factor(self) -> float:
+        return max(1.0, self._tk_scaling() / (96.0 / 72.0))
+
+    def _compute_window_width(self) -> int:
+        return compute_scaled_min_width(WINDOW_WIDTH, self._tk_scaling(), self.root.winfo_reqwidth())
+
     def _make_advisor_row(self, parent: tk.Widget, key_text: str, fg: str, bold: bool) -> tk.Label:
         row = tk.Frame(parent, bg=BG_CARD)
         row.pack(fill="x", pady=1)
         tk.Label(row, text=key_text, font=(FONT_FAMILY, 7, "bold"), fg=FG_DIM, bg=BG_CARD, width=9, anchor="nw").pack(side="left")
         font_spec = (FONT_FAMILY, 8, "bold") if bold else (FONT_FAMILY, 8)
-        val = tk.Label(row, text="—", font=font_spec, fg=fg, bg=BG_CARD, anchor="w", justify="left", wraplength=250)
+        val = tk.Label(
+            row,
+            text="—",
+            font=font_spec,
+            fg=fg,
+            bg=BG_CARD,
+            anchor="w",
+            justify="left",
+            wraplength=int(round(250 * self._dpi_factor())),
+        )
         val.pack(side="left", fill="x", expand=True)
         return val
 
@@ -286,11 +332,83 @@ class UsageOverlayApp:
         val_lbl = tk.Label(row, text="100%", font=(FONT_FAMILY, 8), fg=FG_TEXT, bg=BG_CARD, width=16, anchor="e")
         val_lbl.pack(side="right")
 
-        bar = tk.Canvas(row, height=8, bg=BG_BAR_TRACK, highlightthickness=0, bd=0)
+        bar = tk.Canvas(
+            row,
+            width=int(round(90 * self._dpi_factor())),
+            height=10,
+            bg=BG_CARD,
+            highlightthickness=0,
+            bd=0,
+        )
         bar.pack(side="left", fill="x", expand=True, padx=(4, 8))
         bar.bind("<Configure>", lambda _e, c=bar: self._redraw_canvas(c))
 
         return bar, val_lbl
+
+    def _build_daily_tank_card(self, parent: tk.Widget) -> None:
+        self.tank_border = tk.Frame(parent, bg=BORDER_TANK_DEFAULT, bd=0, highlightthickness=0)
+        self.tank_border.pack(fill="x", padx=12, pady=(0, 6))
+
+        inner = tk.Frame(self.tank_border, bg=BG_TANK)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        pad = tk.Frame(inner, bg=BG_TANK)
+        pad.pack(fill="both", expand=True, padx=10, pady=8)
+
+        meta_row = tk.Frame(pad, bg=BG_TANK)
+        meta_row.pack(fill="x")
+
+        tk.Label(
+            meta_row,
+            text="TODAY'S TANK",
+            font=(FONT_FAMILY, 7, "bold"),
+            fg=FG_TANK_KICKER,
+            bg=BG_TANK,
+        ).pack(side="left")
+        self.tank_week_lbl = tk.Label(
+            meta_row,
+            text="—",
+            font=(FONT_FAMILY, 7),
+            fg=FG_TANK_KICKER,
+            bg=BG_TANK,
+        )
+        self.tank_week_lbl.pack(side="right")
+
+        hero_row = tk.Frame(pad, bg=BG_TANK)
+        hero_row.pack(fill="x", pady=(3, 0))
+
+        self.tank_hero_lbl = tk.Label(
+            hero_row,
+            text="100% left",
+            font=(FONT_FAMILY, 12, "bold"),
+            fg=FG_TEXT,
+            bg=BG_TANK,
+        )
+        self.tank_hero_lbl.pack(side="left")
+
+        self.tank_pill_lbl = tk.Label(
+            hero_row,
+            text="ON TRACK",
+            font=(FONT_FAMILY, 7, "bold"),
+            fg=ACCENT_CODEX,
+            bg="#132B24",
+            padx=7,
+            pady=2,
+        )
+        self.tank_pill_lbl.pack(side="right")
+
+        self.tank_bar = tk.Canvas(
+            pad,
+            width=int(round(200 * self._dpi_factor())),
+            height=7,
+            bg=BG_TANK,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.tank_bar.pack(fill="x", pady=(7, 0))
+        self.tank_bar.bind("<Configure>", lambda _e: self._redraw_tank_gauge())
+
+        tk.Frame(parent, bg="#1F2636", height=1).pack(fill="x", padx=16, pady=(0, 7))
 
     def _build_percent_card(self, parent: tk.Widget, title: str, accent: str) -> dict[str, Any]:
         outer = tk.Frame(parent, bg=BG_CARD)
@@ -500,29 +618,66 @@ class UsageOverlayApp:
         self.cal_hint_lbl.configure(text="Reset to default estimates", fg=FG_MUTED)
         self.refresh_view()
 
+    def _redraw_tank_gauge(self) -> None:
+        bar_pct, color = self._tank_gauge_state
+        w = self.tank_bar.winfo_width()
+        h = self.tank_bar.winfo_height()
+        if w <= 1 or h <= 1:
+            return
+        self.tank_bar.delete("all")
+        seg_count = 10
+        gap = 3
+        seg_w = (w - gap * (seg_count - 1)) / seg_count
+        for i in range(seg_count):
+            x0 = int(round(i * (seg_w + gap)))
+            x1 = w if i == seg_count - 1 else int(round(x0 + seg_w))
+            self.tank_bar.create_rectangle(x0, 0, x1, h, fill=BG_TANK_TRACK, outline="")
+            frac = max(0.0, min(1.0, (bar_pct - i * 10.0) / 10.0))
+            if frac > 0.0:
+                fill_x1 = max(x0 + 1, int(round(x0 + (x1 - x0) * frac)))
+                self.tank_bar.create_rectangle(x0, 0, fill_x1, h, fill=color, outline="")
+
     def _redraw_canvas(self, canvas: tk.Canvas) -> None:
         state = self._bar_state.get(canvas)
         if state is None:
             return
-        pct, color = state
+        pct, color, tick_pct = state
         w = canvas.winfo_width()
         h = canvas.winfo_height()
         if w <= 1 or h <= 1:
             return
         canvas.delete("all")
+        y0 = 1
+        y1 = max(2, h - 1)
+        canvas.create_rectangle(0, y0, w, y1, fill=BG_BAR_TRACK, outline="")
         fill_w = max(0, min(w, int(round((pct / 100.0) * w))))
         if fill_w > 0:
-            canvas.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+            canvas.create_rectangle(0, y0, fill_w, y1, fill=color, outline="")
+        if tick_pct is not None and w >= 4:
+            tick_x = max(1, min(w - 3, int(round((tick_pct / 100.0) * w)) - 1))
+            canvas.create_rectangle(tick_x - 1, y0, tick_x, y1, fill=BG_MAIN, outline="")
+            canvas.create_rectangle(tick_x + 2, y0, tick_x + 3, y1, fill=BG_MAIN, outline="")
+            canvas.create_rectangle(tick_x, 0, tick_x + 2, h, fill=FG_TEXT, outline="")
 
-    def _set_bar(self, canvas: tk.Canvas, rem_pct: float, default_color: str) -> None:
+    def _set_bar(
+        self,
+        canvas: tk.Canvas,
+        rem_pct: float,
+        default_color: str,
+        tick_pct: float | None = None,
+        override_color: str | None = None,
+    ) -> None:
         clamped = max(0.0, min(100.0, float(rem_pct)))
-        if clamped <= 15.0:
+        if override_color is not None:
+            color = override_color
+        elif clamped <= 15.0:
             color = ACCENT_DANGER
         elif clamped <= 35.0:
             color = ACCENT_WARN
         else:
             color = default_color
-        self._bar_state[canvas] = (clamped, color)
+        tick_clamped = None if tick_pct is None else max(0.0, min(100.0, float(tick_pct)))
+        self._bar_state[canvas] = (clamped, color, tick_clamped)
         self._redraw_canvas(canvas)
 
     def refresh_view(self) -> None:
@@ -554,8 +709,9 @@ class UsageOverlayApp:
             rem_5h = max(0.0, min(100.0, 100.0 - used_5h))
             rem_7d = max(0.0, min(100.0, 100.0 - used_7d))
 
+            week_left_pct = compute_week_left_pct(st["resets_7d_at"], now_ts)
             self._set_bar(card["bar_5h"], rem_5h, card["accent"])
-            self._set_bar(card["bar_7d"], rem_7d, card["accent"])
+            self._set_bar(card["bar_7d"], rem_7d, card["accent"], tick_pct=week_left_pct)
 
             if st["w_5h"] > 0.0 and st["resets_5h_at"] is not None:
                 rst_5h = fmt_countdown(int(st["resets_5h_at"]), now_ts)
@@ -596,10 +752,12 @@ class UsageOverlayApp:
             s_rem = max(0.0, min(100.0, 100.0 - s_used))
             if rl["secondary_expired"]:
                 cc["val_7d"].configure(text="100%")
+                codex_week_left = None
             else:
                 s_rst = fmt_countdown(rl["secondary_resets_at"], now_ts)
                 cc["val_7d"].configure(text=f"{s_rem:.0f}% · {s_rst}")
-            self._set_bar(cc["bar_7d"], s_rem, ACCENT_CODEX)
+                codex_week_left = compute_week_left_pct(rl["secondary_resets_at"], now_ts)
+            self._set_bar(cc["bar_7d"], s_rem, ACCENT_CODEX, tick_pct=codex_week_left)
             codex_tip = f"Codex {p_rem:.0f}%/{s_rem:.0f}%"
             codex_r5 = None if rl["primary_expired"] else rl["primary_resets_at"]
             codex_r7 = None if rl["secondary_expired"] else rl["secondary_resets_at"]
@@ -607,7 +765,7 @@ class UsageOverlayApp:
             cc["val_5h"].configure(text="100%")
             cc["val_7d"].configure(text="100%")
             self._set_bar(cc["bar_5h"], 100.0, ACCENT_CODEX)
-            self._set_bar(cc["bar_7d"], 100.0, ACCENT_CODEX)
+            self._set_bar(cc["bar_7d"], 100.0, ACCENT_CODEX, tick_pct=None)
             codex_tip = "Codex 100%/100%"
             p_rem, s_rem = 100.0, 100.0
             codex_r5, codex_r7 = None, None
@@ -620,6 +778,30 @@ class UsageOverlayApp:
             "resets_5h_at": codex_r5,
             "resets_7d_at": codex_r7,
         }
+        tank = compute_daily_tank(
+            advice_pools,
+            now_ts=now_ts,
+            weights=self.cfg.get("daily_tank_weights") or DEFAULT_DAILY_TANK_WEIGHTS,
+        )
+        tank_styles = {
+            "surplus": (ACCENT_ADVISOR, "SPEND MORE", "#13293D", "#1E3A54", FG_TEXT),
+            "healthy": (ACCENT_CODEX, "ON TRACK", "#132B24", "#233544", FG_TEXT),
+            "low": (ACCENT_WARN, "LOW TODAY", "#2D2514", "#3E321B", FG_TEXT),
+            "on_pace": (ACCENT_CODEX, "DONE TODAY", "#132B24", "#233544", "#CBD5E1"),
+            "slow_down": (ACCENT_DANGER, "SLOW DOWN", "#31191E", "#4A232A", "#FCA5A5"),
+        }
+        color, pill_text, pill_bg, border_color, hero_fg = tank_styles.get(
+            tank["status"],
+            (ACCENT_CODEX, "ON TRACK", "#132B24", "#233544", FG_TEXT),
+        )
+        hero_text = f"{tank['tank_pct']:.0f}% left" if tank["tank_pct"] > 0.5 else "0% left"
+        self.tank_border.configure(bg=border_color)
+        self.tank_week_lbl.configure(text=f"Week {tank['used_pct']:.0f}% used · {tank['pace_pct']:.0f}% pace")
+        self.tank_hero_lbl.configure(text=hero_text, fg=hero_fg)
+        self.tank_pill_lbl.configure(text=pill_text, fg=color, bg=pill_bg)
+        self._tank_gauge_state = (tank["bar_pct"], color)
+        self._redraw_tank_gauge()
+
         advice = compute_advice(advice_pools, now_ts=now_ts, preferred="claude_code")
         self.adv_first_lbl.configure(text=advice["spend_first"])
         self.adv_split_lbl.configure(text=advice["split_line"])
@@ -678,7 +860,7 @@ class UsageOverlayApp:
 
     def _position_window(self) -> None:
         self.root.update_idletasks()
-        w = WINDOW_WIDTH
+        w = self._compute_window_width()
         h = self.root.winfo_reqheight()
         pos = self.cfg.get("window_pos")
         if isinstance(pos, list) and len(pos) == 2:
@@ -694,7 +876,7 @@ class UsageOverlayApp:
 
     def _reposition_if_docked(self) -> None:
         self.root.update_idletasks()
-        w = WINDOW_WIDTH
+        w = self._compute_window_width()
         h = self.root.winfo_reqheight()
         if self.cfg.get("window_pos") is None:
             _, _, right, bottom = get_work_area()

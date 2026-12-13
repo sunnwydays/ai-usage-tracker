@@ -2,7 +2,7 @@
 
 A lightweight, zero-pip-install Windows 10/11 toolkit with two parts:
 
-1. **Taskbar Usage Overlay (`main.py` / `overlay.py` / `tray.py` / `advisor.py`):** Shows **5-hour** and **7-day % remaining** side by side across **Claude Code**, **Codex**, **Antigravity (Gemini)**, and **Antigravity (Partner)**, with a toggleable usage-only advisor (`✦`).
+1. **Taskbar Usage Overlay (`main.py` / `overlay.py` / `tray.py` / `advisor.py`):** Shows an aggregated **Today's Tank** daily budget countdown, weekly pace tick marks, and **5-hour / 7-day % remaining** across **Claude Code**, **Codex**, **Antigravity (Gemini)**, and **Antigravity (Partner)** with DPI-aware sizing and a toggleable usage-only advisor (`✦`).
 2. **General Programmer Router (`delegate.py` + `skills/delegate/SKILL.md`):** Lets **Claude Code** (your main home base) check live headroom and offload coding or review tasks to **Codex** (`codex.exe`) or **Antigravity** (`agy.exe`), while keeping shared plans and handoffs in one central folder configured via `.env`.
 
 Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) and `Pillow` for tray icon generation.
@@ -38,8 +38,9 @@ Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`)
 | **Codex** | `%USERPROFILE%\.codex\sessions\**\*.jsonl` | Reads per-turn deltas plus official server-side `rate_limits` (`primary` 5h and `secondary` 7d `used_percent` + `resets_at`). |
 | **Antigravity (Gemini & Partner)** | `%USERPROFILE%\.gemini\antigravity\brain\*\...\transcript.jsonl` and `antigravity-ide\brain\*\...\transcript.jsonl` | Deduplicates steps across both folders by `(conversation_id, step_index)` and splits `gemini-*` models into **Antigravity (Gemini)** vs `claude-*` / `gpt-*` models into **Antigravity (Partner)**. |
 
-### 2. Fuel-Gauge Bars, Calibration & Reset Windows
-- **% Remaining Bars:** A full colored bar (`100%`) means full quota available. The bar shrinks left as quota is consumed, turning amber at `<= 35%` remaining, red at `<= 15%` remaining, and fully gray at `0%`.
+### 2. Today's Tank, Fuel-Gauge Bars, Calibration & Reset Windows
+- **Today's Tank (Aggregated Daily Budget):** Top summary banner blending all four staggered 7-day pools via `daily_tank_weights` in `data/config.json` (default `30%` Claude Code, `30%` Codex, `30%` Antigravity Gemini, `10%` Antigravity Partner). Displays a 10-segment daily allowance gauge counting down as you spend today, overall weighted `Week % used · % pace`, and a status pill (`SPEND MORE`, `ON TRACK`, `LOW TODAY`, `DONE TODAY`, or `SLOW DOWN`).
+- **% Remaining Bars & Weekly Pace Tick Marks:** A full colored bar (`100%`) means full quota available, turning amber at `<= 35%` remaining and red at `<= 15%` remaining. Each `7d` bar includes a vertical pace tick mark showing how much of that provider's 7-day window remains—bars extending past the tick have surplus room to spend, while bars shorter than the tick are burning faster than time is passing.
 - **Live vs Estimated / Calibrated:**
   - **Codex:** Uses exact server-reported `used_percent` and `resets_at` from Codex rollout logs, automatically resetting to `100%` once `resets_at` passes.
   - **Claude Code & Antigravity:** Computes weighted compute units (`input + 1.25 * cache_write + 0.1 * cache_read + 5.0 * output`) against per-pool 5h/7d ceilings in `data/config.json`. Click `⚙` -> **Calibrate** anytime to enter values from Claude `/usage` (`% used`) or Antigravity **View Usage** (`% left`).
@@ -131,7 +132,7 @@ ai-usage-tracker/
 ├── .env.example                  # Portable environment variable template
 ├── main.py                       # Single-instance entrypoint & --sync / --summary CLI
 ├── overlay.py                    # Frameless dark Tkinter HUD overlay, collapse & calibration
-├── advisor.py                    # Local usage-only spending advisor (Claude-preferred)
+├── advisor.py                    # Local usage-only spending advisor & Today's Tank math
 ├── delegate.py                   # Usage-aware CLI router (Claude Code -> Codex / Antigravity)
 ├── tray.py                       # 64-bit Win32 system tray icon & popup menu
 ├── parsers.py                    # Incremental JSONL parsers for Claude, Codex, Antigravity
