@@ -37,7 +37,17 @@ python "{{DELEGATE_PY}}" run `
   - `--mode write|review`: `write` edits files and runs checks; `review` runs read-only.
   - `--plan <path>`: optionally point to a plan file under `{{PLANS_ROOT}}\<project>\plans\`.
 
-## 3. Shared Plans & Handoffs
+## 3. Background Runs & Live Steering (Steer Inbox)
+
+- Run `python "{{DELEGATE_PY}}" run ...` via Bash with `run_in_background: true` whenever the user wants to keep chatting while Codex or Gemini works.
+- Running workers automatically register in the shared Steer Inbox (`codex-<pid>-...`, `gemini-<pid>-...`) and appear alongside Claude subagents in `node "C:/Users/iF3LL/.claude/hooks/steer-inbox.mjs" list`.
+- While a worker is running:
+  - **Steer by default** whenever corrections, new requirements, or ideas come up: `node "C:/Users/iF3LL/.claude/hooks/steer-inbox.mjs" send "<msg>"`
+  - **Brake** (`--brake`) to interrupt before unwanted edits/commands and restart/redirect immediately.
+  - **Queue** (`--queue`) only when the user explicitly asks to queue until after the current pass finishes.
+  - **Images** (`--image "<path>"`) to forward an image path for inspection; **Target** (`--agent codex|gemini|<prefix>`) when multiple workers are active.
+
+## 4. Shared Plans & Handoffs
 
 - Central folder: `{{PLANS_ROOT}}\<project>\` (`HANDOFF.md`, `plans/`, `done/`).
 - Workers automatically read and update `HANDOFF.md` (`<= 40` lines). After a delegated run finishes, verify `HANDOFF.md` or `git status` / `git diff` in `<repo-path>` before reporting or committing.

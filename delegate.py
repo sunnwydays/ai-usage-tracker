@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+from datetime import datetime, timezone
 import glob
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,10 +25,209 @@ from parsers import sync_all
 
 VALID_EFFORTS = ("low", "medium", "high")
 VALID_TIERS = ("standard", "deep")
+MAX_STEER_CONTINUATIONS = 5
+DEFAULT_STEER_POLL_INTERVAL = 0.5
+DEFAULT_BRAKE_GRACE_SEC = 15.0
+_CODEX_SESSION_RE = re.compile(r"session\s+id:\s*([0-9a-fA-F]{8}-[0-9a-fA-F-]{27})", re.IGNORECASE)
 
 
 def _user_profile() -> Path:
     return Path(os.environ.get("USERPROFILE") or Path.home())
+
+
+def get_steer_inbox_dir() -> Path:
+    """Return Steer Inbox directory, matching steer-inbox.mjs."""
+    env_dir = os.environ.get("STEER_INBOX_DIR", "").strip()
+    if env_dir:
+        return Path(os.path.expandvars(os.path.expanduser(env_dir)))
+    return _user_profile() / ".claude" / "steer-inbox"
+
+
+def norm_steer_cwd(p: str | Path | None) -> str | None:
+    """Normalize cwd identically to steer-inbox.mjs normCwd()."""
+    if p is None:
+        return None
+    s = str(p).strip()
+    if not s:
+        return None
+    msys = re.match(r"^/([a-zA-Z])(?:/(.*))?$", s)
+    if msys:
+        s = f"{msys.group(1)}:/{msys.group(2) or ''}"
+    return os.path.normpath(os.path.abspath(s)).rstrip("\\/").lower()
+
+
+def _safe_agent_id(agent_id: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", str(agent_id))
+
+
+def _make_steer_agent_id(worker: str) -> str:
+    return f"{worker}-{os.getpid()}-{secrets.token_hex(2)}"
+
+
+def _read_json_safe(file_path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_json_atomic(file_path: Path, data: dict[str, Any]) -> None:
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = file_path.with_name(f"{file_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, file_path)
+
+
+def register_steer_agent(
+    inbox_dir: Path,
+    agent_id: str,
+    worker: str,
+    cwd: str | Path,
+    native_hooks: bool,
+) -> Path:
+    """Register an active delegated worker in Steer Inbox agents/."""
+    agent_file = inbox_dir / "agents" / f"{_safe_agent_id(agent_id)}.json"
+    _write_json_atomic(
+        agent_file,
+        {
+            "agent_id": agent_id,
+            "session_id": None,
+            "conversation_id": None,
+            "agent_type": worker,
+            "cwd": norm_steer_cwd(cwd),
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "continuations": 0,
+            "pid": os.getpid(),
+            "native_hooks": native_hooks,
+        },
+    )
+    return agent_file
+
+
+def unregister_steer_agent(agent_file: Path) -> None:
+    """Remove worker registration from Steer Inbox agents/."""
+    try:
+        agent_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _matches_steer_agent(msg: dict[str, Any], agent_id: str, norm_cwd: str | None) -> bool:
+    target_id = msg.get("agent_id")
+    if target_id:
+        t = str(target_id)
+        return agent_id == t or agent_id.startswith(t)
+    msg_cwd = msg.get("cwd")
+    if msg_cwd:
+        return norm_cwd == msg_cwd
+    return True
+
+
+def list_pending_steer_messages(inbox_dir: Path) -> list[tuple[Path, dict[str, Any]]]:
+    messages_dir = inbox_dir / "messages"
+    if not messages_dir.is_dir():
+        return []
+    out: list[tuple[Path, dict[str, Any]]] = []
+    for fp in sorted(messages_dir.glob("*.json"), key=lambda p: p.name):
+        data = _read_json_safe(fp)
+        if data is not None:
+            out.append((fp, data))
+    return out
+
+
+def peek_pending_brake(
+    inbox_dir: Path,
+    agent_id: str,
+    norm_cwd: str | None,
+) -> list[tuple[Path, dict[str, Any]]]:
+    return [
+        (fp, data)
+        for fp, data in list_pending_steer_messages(inbox_dir)
+        if _matches_steer_agent(data, agent_id, norm_cwd)
+        and data.get("mode") == "steer"
+        and data.get("brake") is True
+    ]
+
+
+def claim_steer_messages(
+    inbox_dir: Path,
+    agent_id: str,
+    norm_cwd: str | None,
+    modes: set[str],
+) -> list[dict[str, Any]]:
+    pending = list_pending_steer_messages(inbox_dir)
+    if not pending:
+        return []
+    consumed_dir = inbox_dir / "consumed"
+    consumed_dir.mkdir(parents=True, exist_ok=True)
+    claimed: list[dict[str, Any]] = []
+    for fp, data in pending:
+        if not _matches_steer_agent(data, agent_id, norm_cwd):
+            continue
+        if data.get("mode") not in modes:
+            continue
+        dest = consumed_dir / fp.name
+        try:
+            os.rename(fp, dest)
+            claimed.append(data)
+        except (FileNotFoundError, FileExistsError):
+            continue
+    return claimed
+
+
+def detect_native_hooks(worker: str) -> bool:
+    """Detect whether global native steer-inbox hooks are configured for the worker."""
+    override = os.environ.get("DELEGATE_NATIVE_HOOKS", "").strip().lower()
+    if override in ("0", "false", "no", "off"):
+        return False
+    if override in ("1", "true", "yes", "on"):
+        return True
+
+    if worker == "gemini":
+        data = _read_json_safe(_user_profile() / ".gemini" / "config" / "hooks.json")
+        if not isinstance(data, dict):
+            return False
+        spec = data.get("steer-inbox")
+        return isinstance(spec, dict) and spec.get("enabled") is not False
+
+    if worker == "codex":
+        data = _read_json_safe(_user_profile() / ".codex" / "hooks.json")
+        if not isinstance(data, dict):
+            return False
+        return "steer-inbox" in json.dumps(data)
+
+    return False
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child process and its descendants cleanly on Windows or POSIX."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def find_codex_bin() -> str | None:
@@ -239,6 +441,19 @@ def choose_worker(
     }
 
 
+def _dedup_dirs(extra_dirs: list[str] | None, exclude: list[str] | None = None) -> list[str]:
+    seen = {norm_steer_cwd(p) for p in (exclude or []) if p}
+    out: list[str] = []
+    for d in extra_dirs or []:
+        if not d:
+            continue
+        nd = norm_steer_cwd(d)
+        if nd and nd not in seen:
+            seen.add(nd)
+            out.append(str(d))
+    return out
+
+
 def build_codex_cmd(
     codex_bin: str,
     cwd: str,
@@ -247,6 +462,8 @@ def build_codex_cmd(
     model: str | None = None,
     effort: str = "medium",
     plans_root: Path | None = None,
+    images: list[str] | None = None,
+    extra_dirs: list[str] | None = None,
 ) -> list[str]:
     """Build non-interactive codex exec command with model and reasoning effort."""
     plans = Path(plans_root) if plans_root is not None else get_plans_root()
@@ -261,14 +478,45 @@ def build_codex_cmd(
         "-s",
         sandbox,
         "--skip-git-repo-check",
-        "-o",
-        str(last_msg_path),
     ]
+    for d in _dedup_dirs(extra_dirs, exclude=[cwd, str(plans)]):
+        cmd.extend(["--add-dir", d])
+    for img in images or []:
+        if img:
+            cmd.extend(["-i", str(img)])
+    cmd.extend(["-o", str(last_msg_path)])
     if model:
         cmd.extend(["-m", model])
     if effort:
         cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.append("-")
+    return cmd
+
+
+def build_codex_resume_cmd(
+    codex_bin: str,
+    session_id: str,
+    last_msg_path: Path,
+    model: str | None = None,
+    effort: str = "medium",
+    images: list[str] | None = None,
+) -> list[str]:
+    """Build non-interactive codex exec resume command for an existing session."""
+    cmd = [
+        codex_bin,
+        "exec",
+        "resume",
+        "--skip-git-repo-check",
+    ]
+    for img in images or []:
+        if img:
+            cmd.extend(["-i", str(img)])
+    cmd.extend(["-o", str(last_msg_path)])
+    if model:
+        cmd.extend(["-m", model])
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
+    cmd.extend([session_id, "-"])
     return cmd
 
 
@@ -279,19 +527,29 @@ def build_agy_cmd(
     model: str | None = None,
     effort: str = "medium",
     plans_root: Path | None = None,
+    agent_id: str | None = None,
+    conversation_id: str | None = None,
+    extra_dirs: list[str] | None = None,
 ) -> list[str]:
     """Build non-interactive Antigravity (agy.exe) print-mode command with model and effort."""
     plans = Path(plans_root) if plans_root is not None else get_plans_root()
     agy_mode = "auto" if mode == "write" else "plan"
+    prompt_arg = f"Read and execute the task brief in {brief_path}"
+    if agent_id:
+        prompt_arg += f" [steer:{agent_id}]"
     cmd = [
         agy_bin,
         "--print",
-        f"Read and execute the task brief in {brief_path}",
+        prompt_arg,
         "--mode",
         agy_mode,
         "--add-dir",
         str(plans),
     ]
+    for d in _dedup_dirs(extra_dirs, exclude=[str(plans)]):
+        cmd.extend(["--add-dir", d])
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
     if model:
         cmd.extend(["--model", model])
     if effort:
@@ -350,6 +608,493 @@ def _compose_worker_prompt(
         ]
     )
     return "\n".join(lines)
+
+
+def _collect_images_and_dirs(messages: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    images: list[str] = []
+    dirs: list[str] = []
+    seen_imgs: set[str] = set()
+    seen_dirs: set[str] = set()
+    for msg in messages:
+        raw_img = msg.get("image")
+        if not raw_img:
+            continue
+        img_str = str(raw_img)
+        if img_str not in seen_imgs:
+            seen_imgs.add(img_str)
+            images.append(img_str)
+        parent = str(Path(img_str).parent)
+        norm_p = norm_steer_cwd(parent) or parent
+        if norm_p not in seen_dirs:
+            seen_dirs.add(norm_p)
+            dirs.append(parent)
+    return images, dirs
+
+
+def _format_steer_messages_for_prompt(messages: list[dict[str, Any]], worker: str) -> str:
+    lines: list[str] = []
+    for msg in messages:
+        if msg.get("mode") == "queue":
+            label = "QUEUE"
+        elif msg.get("brake"):
+            label = "STEER+BRAKE"
+        else:
+            label = "STEER"
+        line = f"- [{label}] {msg.get('text', '')}"
+        img = msg.get("image")
+        if img:
+            if worker == "codex":
+                line += f"\n  Attached image: {img} — inspect this image (attached / via view_image) before continuing."
+            else:
+                line += f"\n  Attached image: {img} — call read_file on this image before continuing."
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _git_working_tree_summary(cwd: Path) -> str:
+    parts: list[str] = []
+    for label, git_args in (("git status --short", ["git", "status", "--short"]), ("git diff --stat", ["git", "diff", "--stat"])):
+        try:
+            res = subprocess.run(
+                git_args,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            out = (res.stdout or "").strip()
+            if res.returncode == 0 and out:
+                parts.append(f"{label}:\n{out[:1200]}")
+        except Exception:
+            pass
+    return "\n\n".join(parts)
+
+
+def _compose_followup_prompt(
+    original_task: str,
+    messages: list[dict[str, Any]],
+    cwd: Path,
+    handoff_path: Path,
+    mode: str,
+    worker: str,
+    braked: bool,
+    resumed: bool,
+    prev_output: str = "",
+) -> str:
+    formatted = _format_steer_messages_for_prompt(messages, worker)
+    if resumed:
+        header = (
+            "PAUSED BY USER STEER — incorporate the user's update immediately and adjust your work:"
+            if braked
+            else "The user sent follow-up instruction(s) before you wrap up:"
+        )
+        return (
+            f"{header}\n\n"
+            f"{formatted}\n\n"
+            f"Mode remains `{mode}`. Re-verify affected files/tests after your final edit, "
+            f"update `{handoff_path}` concisely (<= 40 lines), and keep your final summary under 15 lines."
+        )
+
+    lines = [
+        "Role: You are continuing an interrupted/follow-up engineering task autonomously.",
+        "",
+        "Context:",
+        f"- Working directory: {cwd}",
+        f"- Shared handoff file: {handoff_path}",
+        f"- Mode: `{mode}`",
+        "",
+        "Original Task:",
+        original_task.strip(),
+    ]
+    git_summary = _git_working_tree_summary(cwd)
+    if git_summary:
+        lines.extend(["", "Current Workspace Changes (from previous pass):", git_summary])
+    if prev_output.strip():
+        tail = prev_output.strip()[-1200:]
+        lines.extend(["", "Previous Pass Output (tail):", tail])
+
+    reason = (
+        "Previous pass was interrupted by a user --brake steer. Inspect current workspace files and incorporate:"
+        if braked
+        else "Follow-up user instruction(s) queued/steered for completion:"
+    )
+    lines.extend(
+        [
+            "",
+            reason,
+            formatted,
+            "",
+            f"Instructions: Inspect `{handoff_path}` and current workspace changes first. "
+            f"Apply the updates above, verify after your final edit, update `{handoff_path}` (<= 40 lines), "
+            "and keep your final summary under 15 lines.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _run_worker_once(
+    worker: str,
+    cmd: list[str],
+    cwd_path: Path,
+    prompt: str | None,
+    last_msg_path: Path | None,
+    timeout: int,
+    inbox_dir: Path,
+    agent_id: str,
+    norm_cwd: str | None,
+    native_hooks: bool,
+    poll_interval: float,
+    brake_grace_sec: float,
+) -> dict[str, Any]:
+    """Execute one worker pass using temp-file I/O and poll Steer Inbox for --brake."""
+    child_env = os.environ.copy()
+    child_env["STEER_AGENT_ID"] = agent_id
+    child_env["STEER_INBOX_DIR"] = str(inbox_dir)
+
+    rc = 1
+    timed_out = False
+    braked_messages: list[dict[str, Any]] = []
+    stdout_text = ""
+    stderr_text = ""
+    last_msg_text = ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        stdout_log = tmp_path / "stdout.log"
+        stderr_log = tmp_path / "stderr.log"
+        stdin_file = tmp_path / "stdin.txt"
+
+        with ExitStack() as stack:
+            out_f = stack.enter_context(stdout_log.open("w", encoding="utf-8", errors="replace"))
+            err_f = stack.enter_context(stderr_log.open("w", encoding="utf-8", errors="replace"))
+            if prompt is not None:
+                stdin_file.write_text(prompt, encoding="utf-8")
+                in_f = stack.enter_context(stdin_file.open("r", encoding="utf-8", errors="replace"))
+            else:
+                in_f = subprocess.DEVNULL
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd_path),
+                stdin=in_f,
+                stdout=out_f,
+                stderr=err_f,
+                env=child_env,
+            )
+
+            deadline = time.monotonic() + max(1, int(timeout))
+            first_seen_brake: dict[str, float] = {}
+
+            while True:
+                if proc.poll() is not None:
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    _kill_process_tree(proc)
+                    timed_out = True
+                    break
+
+                pending_brakes = peek_pending_brake(inbox_dir, agent_id, norm_cwd)
+                if pending_brakes:
+                    current_ids: list[str] = []
+                    for fp, data in pending_brakes:
+                        mid = str(data.get("id") or fp.name)
+                        current_ids.append(mid)
+                        first_seen_brake.setdefault(mid, now)
+                    for stale_id in list(first_seen_brake):
+                        if stale_id not in current_ids:
+                            first_seen_brake.pop(stale_id, None)
+
+                    oldest_age = max(now - first_seen_brake[mid] for mid in current_ids)
+                    if not native_hooks or oldest_age >= brake_grace_sec:
+                        # Claim atomically before killing so a native hook cannot double-consume it.
+                        claimed = claim_steer_messages(inbox_dir, agent_id, norm_cwd, {"steer"})
+                        if claimed:
+                            _kill_process_tree(proc)
+                            braked_messages = claimed
+                            break
+                else:
+                    first_seen_brake.clear()
+
+                time.sleep(max(0.05, poll_interval))
+
+            if proc.poll() is None:
+                proc.wait()
+            rc = int(proc.returncode if proc.returncode is not None else 1)
+
+        # All file handles are now closed before reading logs and before tmp cleanup.
+        stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace").strip()
+        stderr_text = stderr_log.read_text(encoding="utf-8", errors="replace").strip()
+        if last_msg_path is not None and last_msg_path.exists():
+            last_msg_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+
+    if timed_out:
+        output_text = f"Worker '{worker}' timed out after {timeout}s."
+        rc = 124
+    elif last_msg_text:
+        output_text = last_msg_text
+    else:
+        output_text = stdout_text or stderr_text
+
+    session_id = None
+    for blob in (stderr_text, stdout_text):
+        m = _CODEX_SESSION_RE.search(blob)
+        if m:
+            session_id = m.group(1)
+            break
+
+    return {
+        "rc": rc,
+        "output_text": output_text,
+        "raw_output": f"{stdout_text}\n{stderr_text}".strip(),
+        "timed_out": timed_out,
+        "braked_messages": braked_messages,
+        "session_id": session_id,
+    }
+
+
+def _bump_agent_continuations(agent_file: Path, count: int) -> None:
+    record = _read_json_safe(agent_file)
+    if not record:
+        return
+    record["continuations"] = count
+    _write_json_atomic(agent_file, record)
+
+
+def run_delegated_task(
+    worker: str,
+    binary: str,
+    cwd_path: Path,
+    handoff_path: Path,
+    brief_path: Path,
+    task: str,
+    mode: str = "write",
+    resolved_model: str = "",
+    resolved_effort: str = "medium",
+    tier: str = "standard",
+    plan_path: str | None = None,
+    timeout: int = 600,
+    inbox_dir: Path | None = None,
+    agent_id: str | None = None,
+    native_hooks: bool | None = None,
+    poll_interval: float | None = None,
+    brake_grace_sec: float | None = None,
+    max_continuations: int = MAX_STEER_CONTINUATIONS,
+) -> dict[str, Any]:
+    """Run a delegated worker with Steer Inbox registration, mid-run --brake, and post-run continuations."""
+    resolved_inbox = inbox_dir if inbox_dir is not None else get_steer_inbox_dir()
+    resolved_agent_id = agent_id or _make_steer_agent_id(worker)
+    use_native_hooks = detect_native_hooks(worker) if native_hooks is None else native_hooks
+    norm_cwd = norm_steer_cwd(cwd_path)
+
+    if poll_interval is None:
+        poll_interval = float(os.environ.get("DELEGATE_STEER_POLL_SEC", DEFAULT_STEER_POLL_INTERVAL))
+    if brake_grace_sec is None:
+        brake_grace_sec = float(os.environ.get("DELEGATE_BRAKE_GRACE_SEC", DEFAULT_BRAKE_GRACE_SEC))
+
+    agent_file = register_steer_agent(
+        inbox_dir=resolved_inbox,
+        agent_id=resolved_agent_id,
+        worker=worker,
+        cwd=cwd_path,
+        native_hooks=use_native_hooks,
+    )
+
+    current_prompt = _compose_worker_prompt(
+        task=task,
+        cwd=str(cwd_path),
+        handoff_path=handoff_path,
+        plan_path=plan_path,
+        mode=mode,
+        worker=worker,
+        model=resolved_model,
+        effort=resolved_effort,
+        tier=tier,
+    )
+
+    passes = 0
+    continuations = 0
+    rc = 1
+    output_text = ""
+    session_id: str | None = None
+    conversation_id: str | None = None
+    pending_images: list[str] = []
+    pending_extra_dirs: list[str] = []
+    try_resume = False
+    pending_retry_messages: list[dict[str, Any]] | None = None
+    pending_retry_braked = False
+
+    try:
+        while True:
+            passes += 1
+            if worker == "codex":
+                with tempfile.TemporaryDirectory() as msg_tmp:
+                    last_msg_path = Path(msg_tmp) / "codex_last_msg.txt"
+                    if try_resume and session_id:
+                        cmd = build_codex_resume_cmd(
+                            codex_bin=binary,
+                            session_id=session_id,
+                            last_msg_path=last_msg_path,
+                            model=resolved_model or None,
+                            effort=resolved_effort,
+                            images=pending_images or None,
+                        )
+                    else:
+                        cmd = build_codex_cmd(
+                            codex_bin=binary,
+                            cwd=str(cwd_path),
+                            last_msg_path=last_msg_path,
+                            mode=mode,
+                            model=resolved_model or None,
+                            effort=resolved_effort,
+                            images=pending_images or None,
+                            extra_dirs=pending_extra_dirs or None,
+                        )
+                    res = _run_worker_once(
+                        worker=worker,
+                        cmd=cmd,
+                        cwd_path=cwd_path,
+                        prompt=current_prompt,
+                        last_msg_path=last_msg_path,
+                        timeout=timeout,
+                        inbox_dir=resolved_inbox,
+                        agent_id=resolved_agent_id,
+                        norm_cwd=norm_cwd,
+                        native_hooks=use_native_hooks,
+                        poll_interval=poll_interval,
+                        brake_grace_sec=brake_grace_sec,
+                    )
+            else:
+                brief_path.parent.mkdir(parents=True, exist_ok=True)
+                brief_path.write_text(current_prompt, encoding="utf-8")
+                cmd = build_agy_cmd(
+                    agy_bin=binary,
+                    brief_path=brief_path,
+                    mode=mode,
+                    model=resolved_model or None,
+                    effort=resolved_effort,
+                    agent_id=resolved_agent_id,
+                    conversation_id=conversation_id if try_resume else None,
+                    extra_dirs=pending_extra_dirs or None,
+                )
+                res = _run_worker_once(
+                    worker=worker,
+                    cmd=cmd,
+                    cwd_path=cwd_path,
+                    prompt=None,
+                    last_msg_path=None,
+                    timeout=timeout,
+                    inbox_dir=resolved_inbox,
+                    agent_id=resolved_agent_id,
+                    norm_cwd=norm_cwd,
+                    native_hooks=use_native_hooks,
+                    poll_interval=poll_interval,
+                    brake_grace_sec=brake_grace_sec,
+                )
+
+            rc = res["rc"]
+            output_text = res["output_text"]
+
+            record = _read_json_safe(agent_file) or {}
+            if record.get("session_id"):
+                session_id = str(record["session_id"])
+            elif res.get("session_id"):
+                session_id = str(res["session_id"])
+            if record.get("conversation_id"):
+                conversation_id = str(record["conversation_id"])
+
+            # If a resume attempt failed with no substantive output, fall back once to a fresh pass.
+            if (
+                try_resume
+                and rc != 0
+                and not res["timed_out"]
+                and not res["braked_messages"]
+                and pending_retry_messages is not None
+                and len(output_text.strip()) < 200
+            ):
+                try_resume = False
+                current_prompt = _compose_followup_prompt(
+                    original_task=task,
+                    messages=pending_retry_messages,
+                    cwd=cwd_path,
+                    handoff_path=handoff_path,
+                    mode=mode,
+                    worker=worker,
+                    braked=pending_retry_braked,
+                    resumed=False,
+                    prev_output=output_text,
+                )
+                pending_retry_messages = None
+                continue
+
+            pending_retry_messages = None
+
+            if res["braked_messages"]:
+                continuations = max(continuations, int(record.get("continuations") or 0)) + 1
+                if continuations > max_continuations:
+                    break
+                _bump_agent_continuations(agent_file, continuations)
+                msgs = res["braked_messages"]
+                pending_images, pending_extra_dirs = _collect_images_and_dirs(msgs)
+                can_resume = bool(session_id if worker == "codex" else conversation_id)
+                try_resume = can_resume
+                pending_retry_messages = msgs if can_resume else None
+                pending_retry_braked = True
+                current_prompt = _compose_followup_prompt(
+                    original_task=task,
+                    messages=msgs,
+                    cwd=cwd_path,
+                    handoff_path=handoff_path,
+                    mode=mode,
+                    worker=worker,
+                    braked=True,
+                    resumed=can_resume,
+                    prev_output=output_text,
+                )
+                continue
+
+            if res["timed_out"]:
+                break
+
+            continuations = max(continuations, int(record.get("continuations") or 0))
+            if continuations >= max_continuations:
+                break
+
+            followups = claim_steer_messages(resolved_inbox, resolved_agent_id, norm_cwd, {"steer", "queue"})
+            if not followups:
+                break
+
+            continuations += 1
+            _bump_agent_continuations(agent_file, continuations)
+            pending_images, pending_extra_dirs = _collect_images_and_dirs(followups)
+            can_resume = bool(session_id if worker == "codex" else conversation_id)
+            try_resume = can_resume
+            pending_retry_messages = followups if can_resume else None
+            pending_retry_braked = False
+            current_prompt = _compose_followup_prompt(
+                original_task=task,
+                messages=followups,
+                cwd=cwd_path,
+                handoff_path=handoff_path,
+                mode=mode,
+                worker=worker,
+                braked=False,
+                resumed=can_resume,
+                prev_output=output_text,
+            )
+    finally:
+        unregister_steer_agent(agent_file)
+
+    return {
+        "rc": rc,
+        "output_text": output_text,
+        "agent_id": resolved_agent_id,
+        "passes": passes,
+        "continuations": continuations,
+    }
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -441,77 +1186,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
         effort=args.effort,
     )
 
-    prompt = _compose_worker_prompt(
-        task=args.task,
-        cwd=str(cwd_path),
-        handoff_path=paths["handoff"],
-        plan_path=args.plan,
-        mode=args.mode,
-        worker=worker,
-        model=resolved_model,
-        effort=resolved_effort,
-        tier=args.tier,
-    )
-
     t0 = time.time()
-    output_text = ""
-    rc = 1
-
-    if worker == "codex":
-        with tempfile.TemporaryDirectory() as tmp:
-            last_msg_path = Path(tmp) / "codex_last_msg.txt"
-            cmd = build_codex_cmd(
-                codex_bin=binary,
-                cwd=str(cwd_path),
-                last_msg_path=last_msg_path,
-                mode=args.mode,
-                model=resolved_model,
-                effort=resolved_effort,
-            )
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    input=prompt,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    capture_output=True,
-                    timeout=args.timeout,
-                )
-                rc = proc.returncode
-                if last_msg_path.exists():
-                    output_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
-                if not output_text:
-                    output_text = (proc.stdout or proc.stderr or "").strip()
-            except subprocess.TimeoutExpired:
-                rc = 124
-                output_text = f"Worker '{worker}' timed out after {args.timeout}s."
-    else:
-        brief_path = paths["project_dir"] / ".last_brief.md"
-        brief_path.write_text(prompt, encoding="utf-8")
-        cmd = build_agy_cmd(
-            agy_bin=binary,
-            brief_path=brief_path,
-            mode=args.mode,
-            model=resolved_model,
-            effort=resolved_effort,
-        )
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cwd_path),
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                timeout=args.timeout,
-            )
-            rc = proc.returncode
-            output_text = (proc.stdout or proc.stderr or "").strip()
-        except subprocess.TimeoutExpired:
-            rc = 124
-            output_text = f"Worker '{worker}' timed out after {args.timeout}s."
-
+    brief_path = paths["project_dir"] / ".last_brief.md"
+    result = run_delegated_task(
+        worker=worker,
+        binary=binary,
+        cwd_path=cwd_path,
+        handoff_path=paths["handoff"],
+        brief_path=brief_path,
+        task=args.task,
+        mode=args.mode,
+        resolved_model=resolved_model,
+        resolved_effort=resolved_effort,
+        tier=args.tier,
+        plan_path=args.plan,
+        timeout=args.timeout,
+    )
+    rc = result["rc"]
+    output_text = result["output_text"]
     duration = time.time() - t0
     try:
         sync_all(db, cfg)
@@ -520,6 +1212,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     print("=== Delegated Run Complete ===")
     print(f"worker={worker} model={resolved_model} effort={resolved_effort} tier={args.tier} exit_code={rc} duration={duration:.1f}s")
+    print(f"agent_id={result['agent_id']} passes={result['passes']}")
     print(f"handoff={paths['handoff']}")
     print("--- Worker Output ---")
     print(output_text)
