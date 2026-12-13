@@ -6,8 +6,14 @@ $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $MainPy = Join-Path $AppDir "main.py"
 
 $PythonW = (Get-Command pythonw.exe -ErrorAction SilentlyContinue).Source
+if (-not $PythonW -and (Get-Command py -ErrorAction SilentlyContinue)) {
+    $PythonW = (& py -3 -c "import sys, pathlib; p=pathlib.Path(sys.executable).with_name('pythonw.exe'); print(p if p.exists() else sys.executable)" 2>$null | Select-Object -First 1)
+}
+if (-not $PythonW -and (Get-Command python.exe -ErrorAction SilentlyContinue)) {
+    $PythonW = (Get-Command python.exe).Source
+}
 if (-not $PythonW) {
-    $PythonW = "C:\Users\iF3LL\AppData\Local\Programs\Python\Python312\pythonw.exe"
+    throw "Could not locate pythonw.exe or python.exe on PATH."
 }
 
 $TaskName = "AIUsageTrackerSync"
@@ -17,4 +23,4 @@ $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Sync Claude Code, Codex, and Antigravity logs into AI Usage Tracker SQLite DB every 15 minutes." -Force | Out-Null
 
-Write-Host "Registered Task Scheduler job '$TaskName' (every 15 minutes)."
+Write-Host "Registered Task Scheduler job '$TaskName' (every 15 minutes) using $PythonW."

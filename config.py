@@ -19,8 +19,46 @@ ICON_PATH = ASSETS_DIR / "tray_icon.ico"
 STARTUP_VBS_NAME = "AIUsageTracker.vbs"
 
 
+def load_dotenv(dotenv_path: Path = APP_DIR / ".env") -> dict[str, str]:
+    """Load KEY=VALUE pairs from .env without overriding existing process env vars."""
+    loaded: dict[str, str] = {}
+    if not dotenv_path.exists():
+        return loaded
+    try:
+        lines = dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return loaded
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+            val = val[1:-1]
+        loaded[key] = val
+        if key not in os.environ or os.environ[key] == "":
+            os.environ[key] = val
+    return loaded
+
+
+load_dotenv()
+
+
 def _user_profile() -> Path:
     return Path(os.environ.get("USERPROFILE") or Path.home())
+
+
+def get_plans_root() -> Path:
+    """Return central plans/handoffs directory from AI_PLANS_ROOT or Documents\\ai-plans."""
+    raw = os.environ.get("AI_PLANS_ROOT", "").strip()
+    if raw:
+        return Path(os.path.expandvars(os.path.expanduser(raw)))
+    return _user_profile() / "Documents" / "ai-plans"
 
 
 def default_roots() -> dict[str, Any]:
@@ -129,6 +167,17 @@ def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
 
     if cfg.get("default_window") not in {"5h", "today", "7d", "all"}:
         cfg["default_window"] = "5h"
+
+    extra_env = os.environ.get("AI_TRACKER_EXTRA_ROOTS", "").strip()
+    if extra_env:
+        existing = list(cfg.get("extra_roots") or [])
+        seen = {str(x) for x in existing}
+        for item in extra_env.split(";"):
+            p = item.strip()
+            if p and p not in seen:
+                existing.append(p)
+                seen.add(p)
+        cfg["extra_roots"] = existing
 
     return cfg
 

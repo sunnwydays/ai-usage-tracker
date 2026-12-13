@@ -16,11 +16,12 @@ import time
 from typing import Any
 
 from advisor import compute_advice
-from config import DB_PATH, DEFAULT_LIMITS, load_config
+from config import DB_PATH, DEFAULT_LIMITS, get_plans_root, load_config
 from db import UsageDB
 from parsers import sync_all
 
-PLANS_ROOT = Path(r"C:\Users\iF3LL\Documents\code grind\_plans")
+VALID_EFFORTS = ("low", "medium", "high")
+VALID_TIERS = ("standard", "deep")
 
 
 def _user_profile() -> Path:
@@ -28,7 +29,12 @@ def _user_profile() -> Path:
 
 
 def find_codex_bin() -> str | None:
-    """Locate codex.exe on PATH or inside VS Code's OpenAI extension."""
+    """Locate codex.exe from CODEX_BIN env var, PATH, or VS Code's OpenAI extension."""
+    env_bin = os.environ.get("CODEX_BIN", "").strip()
+    if env_bin:
+        p = Path(os.path.expandvars(os.path.expanduser(env_bin)))
+        if p.exists():
+            return str(p)
     on_path = shutil.which("codex")
     if on_path:
         return on_path
@@ -46,7 +52,12 @@ def find_codex_bin() -> str | None:
 
 
 def find_agy_bin() -> str | None:
-    """Locate agy.exe on PATH or under %USERPROFILE%\\.gemini\\bin."""
+    """Locate agy.exe from AGY_BIN env var, PATH, or %USERPROFILE%\\.gemini\\bin."""
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin:
+        p = Path(os.path.expandvars(os.path.expanduser(env_bin)))
+        if p.exists():
+            return str(p)
     on_path = shutil.which("agy")
     if on_path:
         return on_path
@@ -59,10 +70,11 @@ def _sanitize_project_name(name: str) -> str:
     return cleaned or "default"
 
 
-def ensure_project_plans(project_name: str, plans_root: Path = PLANS_ROOT) -> dict[str, Path]:
-    """Ensure central _plans/<project>/ directory, plans/, done/, and HANDOFF.md exist."""
+def ensure_project_plans(project_name: str, plans_root: Path | None = None) -> dict[str, Path]:
+    """Ensure central plans/<project>/ directory, plans/, done/, and HANDOFF.md exist."""
+    root = Path(plans_root) if plans_root is not None else get_plans_root()
     safe_name = _sanitize_project_name(project_name)
-    proj_dir = Path(plans_root) / safe_name
+    proj_dir = root / safe_name
     plans_dir = proj_dir / "plans"
     done_dir = proj_dir / "done"
     plans_dir.mkdir(parents=True, exist_ok=True)
@@ -89,6 +101,49 @@ def ensure_project_plans(project_name: str, plans_root: Path = PLANS_ROOT) -> di
         "plans": plans_dir,
         "done": done_dir,
     }
+
+
+def resolve_worker_model_and_effort(
+    worker: str,
+    tier: str = "standard",
+    model: str | None = None,
+    effort: str | None = None,
+) -> tuple[str, str]:
+    """Resolve model ID and reasoning effort from args and .env defaults."""
+    norm_tier = "deep" if tier == "deep" else "standard"
+
+    if worker == "codex":
+        env_effort = os.environ.get("DELEGATE_CODEX_EFFORT", "medium").strip().lower()
+        resolved_effort = (effort or env_effort or "medium").strip().lower()
+        if resolved_effort not in VALID_EFFORTS:
+            resolved_effort = "medium"
+
+        if model and model.strip():
+            resolved_model = model.strip()
+        elif norm_tier == "deep":
+            resolved_model = (os.environ.get("DELEGATE_CODEX_DEEP_MODEL") or "gpt-6.2-astra").strip()
+        else:
+            resolved_model = (os.environ.get("DELEGATE_CODEX_MODEL") or "gpt-6.2-sol").strip()
+        return resolved_model, resolved_effort
+
+    # Antigravity (Gemini)
+    env_effort = os.environ.get("DELEGATE_GEMINI_EFFORT", "medium").strip().lower()
+    resolved_effort = (effort or env_effort or "medium").strip().lower()
+    if resolved_effort not in VALID_EFFORTS:
+        resolved_effort = "medium"
+
+    if model and model.strip():
+        resolved_model = model.strip()
+    elif norm_tier == "deep":
+        resolved_model = (os.environ.get("DELEGATE_GEMINI_DEEP_MODEL") or "gemini-4-neon-medium").strip()
+    else:
+        resolved_model = (os.environ.get("DELEGATE_GEMINI_MODEL") or "gemini-4-hydrogen-medium").strip()
+
+    # Align Antigravity model suffix (-low/-medium/-high) when effort is explicitly selected
+    if effort:
+        resolved_model = re.sub(r"-(low|medium|high)$", f"-{resolved_effort}", resolved_model)
+
+    return resolved_model, resolved_effort
 
 
 def _compute_pool_percentages(db: UsageDB, cfg: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int]:
@@ -190,9 +245,11 @@ def build_codex_cmd(
     last_msg_path: Path,
     mode: str = "write",
     model: str | None = None,
-    plans_root: Path = PLANS_ROOT,
+    effort: str = "medium",
+    plans_root: Path | None = None,
 ) -> list[str]:
-    """Build non-interactive codex exec command."""
+    """Build non-interactive codex exec command with model and reasoning effort."""
+    plans = Path(plans_root) if plans_root is not None else get_plans_root()
     sandbox = "workspace-write" if mode == "write" else "read-only"
     cmd = [
         codex_bin,
@@ -200,7 +257,7 @@ def build_codex_cmd(
         "-C",
         str(cwd),
         "--add-dir",
-        str(plans_root),
+        str(plans),
         "-s",
         sandbox,
         "--skip-git-repo-check",
@@ -209,6 +266,8 @@ def build_codex_cmd(
     ]
     if model:
         cmd.extend(["-m", model])
+    if effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd.append("-")
     return cmd
 
@@ -218,9 +277,11 @@ def build_agy_cmd(
     brief_path: Path,
     mode: str = "write",
     model: str | None = None,
-    plans_root: Path = PLANS_ROOT,
+    effort: str = "medium",
+    plans_root: Path | None = None,
 ) -> list[str]:
-    """Build non-interactive Antigravity (agy.exe) print-mode command."""
+    """Build non-interactive Antigravity (agy.exe) print-mode command with model and effort."""
+    plans = Path(plans_root) if plans_root is not None else get_plans_root()
     agy_mode = "auto" if mode == "write" else "plan"
     cmd = [
         agy_bin,
@@ -229,10 +290,12 @@ def build_agy_cmd(
         "--mode",
         agy_mode,
         "--add-dir",
-        str(plans_root),
+        str(plans),
     ]
     if model:
         cmd.extend(["--model", model])
+    if effort:
+        cmd.extend(["--effort", effort])
     return cmd
 
 
@@ -242,28 +305,45 @@ def _compose_worker_prompt(
     handoff_path: Path,
     plan_path: str | None,
     mode: str,
+    worker: str = "codex",
+    model: str = "",
+    effort: str = "medium",
+    tier: str = "standard",
 ) -> str:
+    """Compose a concise, high-signal engineering prompt for delegated workers."""
+    mode_rule = (
+        "Mode is `write`: make minimal, idiomatic edits matching the codebase's existing patterns, "
+        "and run the project's relevant tests, typechecks, or linters before finishing."
+        if mode == "write"
+        else "Mode is `review` (read-only): do NOT modify any source files; inspect thoroughly and "
+        "report concrete `file:line` findings ordered by severity."
+    )
+
     lines = [
-        f"Working directory: {cwd}",
-        f"Shared handoff file: {handoff_path}",
+        "Role: You are an expert principal software engineer operating autonomously.",
+        "",
+        "Context:",
+        f"- Working directory: {cwd}",
+        f"- Shared handoff file: {handoff_path}",
     ]
     if plan_path:
-        lines.append(f"Plan file: {plan_path}")
+        lines.append(f"- Plan file: {plan_path}")
     lines.extend(
         [
+            f"- Worker config: {worker} | model={model or 'default'} | tier={tier} | effort={effort}",
             "",
-            "Instructions:",
-            f"1. Read `{handoff_path}` first for current project state"
-            + (f" and `{plan_path}` for the plan." if plan_path else "."),
-            f"2. Mode is `{mode}`. "
-            + (
-                "Implement the requested changes cleanly and run relevant tests/checks."
-                if mode == "write"
-                else "Inspect/review only; do NOT edit project source files."
-            ),
-            f"3. Before finishing, update `{handoff_path}` concisely (keep <= 40 lines) with sections: "
-            "Current State, Last Worker Changes (files touched), Verification (command + result), Next / Open.",
-            "4. Keep your final stdout response concise: what changed, what was verified, and any open items.",
+            "Engineering Standards:",
+            f"1. Read `{handoff_path}`"
+            + (f" and `{plan_path}`" if plan_path else "")
+            + " plus relevant files before acting. Never guess file paths, symbols, or APIs.",
+            f"2. {mode_rule}",
+            "3. Subagents & Parallelism: On `deep` or multi-file tasks, parallelize independent read-only "
+            "lookups and delegate well-scoped parallel subtasks to subagents if supported by your runtime, "
+            "keeping final integration and verification unified. Skip subagents for small 1-2 file edits.",
+            "4. Verification: Only report commands and test results you actually ran after your final edit.",
+            f"5. Handoff & Output: Update `{handoff_path}` concisely (<= 40 lines) with Current State, "
+            "Last Worker Changes (files touched), Verification (command + result), and Next / Open. "
+            "Keep your final stdout summary under 15 lines.",
             "",
             "Task:",
             task.strip(),
@@ -279,11 +359,23 @@ def _cmd_status(args: argparse.Namespace) -> int:
     proj_name = args.project or Path.cwd().name
     paths = ensure_project_plans(proj_name)
 
+    codex_std, codex_eff = resolve_worker_model_and_effort("codex", tier="standard")
+    codex_deep, _ = resolve_worker_model_and_effort("codex", tier="deep")
+    gem_std, gem_eff = resolve_worker_model_and_effort("gemini", tier="standard")
+    gem_deep, _ = resolve_worker_model_and_effort("gemini", tier="deep")
+
+    defaults = {
+        "codex": {"standard": codex_std, "deep": codex_deep, "effort": codex_eff},
+        "gemini": {"standard": gem_std, "deep": gem_deep, "effort": gem_eff},
+    }
+
     payload = {
         "project": _sanitize_project_name(proj_name),
+        "plans_root": str(get_plans_root()),
         "handoff_path": str(paths["handoff"]),
         "offload_recommended": res["offload_recommended"],
         "recommended_worker": res["recommended_worker"],
+        "defaults": defaults,
         "advice": res["advice"],
         "pools": res["pools"],
         "binaries": res["binaries"],
@@ -299,6 +391,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"  {p['label']:<22} 5h: {p['rem_5h']:5.1f}% left  |  7d: {p['rem_7d']:5.1f}% left")
     print(f"  Offload from Claude:   {'YES' if res['offload_recommended'] else 'No (Claude healthy)'}")
     print(f"  Recommended worker:    {res['recommended_worker'] or 'NONE FOUND'}")
+    print(f"  Codex defaults:        std={codex_std} | deep={codex_deep} | effort={codex_eff}")
+    print(f"  Gemini defaults:       std={gem_std} | deep={gem_deep} | effort={gem_eff}")
     print(f"  Advisor split:         {res['advice']['split_line']}")
     print(f"  Binaries:              codex={bool(res['binaries']['codex'])}, agy={bool(res['binaries']['gemini'])}")
     print(f"  Handoff file:          {paths['handoff']}")
@@ -340,12 +434,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Requested worker '{worker}' binary not found.", file=sys.stderr)
         return 2
 
+    resolved_model, resolved_effort = resolve_worker_model_and_effort(
+        worker=worker,
+        tier=args.tier,
+        model=args.model,
+        effort=args.effort,
+    )
+
     prompt = _compose_worker_prompt(
         task=args.task,
         cwd=str(cwd_path),
         handoff_path=paths["handoff"],
         plan_path=args.plan,
         mode=args.mode,
+        worker=worker,
+        model=resolved_model,
+        effort=resolved_effort,
+        tier=args.tier,
     )
 
     t0 = time.time()
@@ -360,7 +465,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 cwd=str(cwd_path),
                 last_msg_path=last_msg_path,
                 mode=args.mode,
-                model=args.model,
+                model=resolved_model,
+                effort=resolved_effort,
             )
             try:
                 proc = subprocess.run(
@@ -387,7 +493,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             agy_bin=binary,
             brief_path=brief_path,
             mode=args.mode,
-            model=args.model,
+            model=resolved_model,
+            effort=resolved_effort,
         )
         try:
             proc = subprocess.run(
@@ -411,8 +518,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    print(f"=== Delegated Run Complete ===")
-    print(f"worker={worker} exit_code={rc} duration={duration:.1f}s")
+    print("=== Delegated Run Complete ===")
+    print(f"worker={worker} model={resolved_model} effort={resolved_effort} tier={args.tier} exit_code={rc} duration={duration:.1f}s")
     print(f"handoff={paths['handoff']}")
     print("--- Worker Output ---")
     print(output_text)
@@ -424,21 +531,23 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Show live usage headroom & recommended worker")
-    p_status.add_argument("--project", default=None, help="Project name under _plans/")
+    p_status.add_argument("--project", default=None, help="Project name under AI_PLANS_ROOT")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_status.add_argument("--no-sync", action="store_true", help="Skip incremental log sync")
 
-    p_handoff = sub.add_parser("handoff", help="Ensure and print _plans/<project>/HANDOFF.md")
-    p_handoff.add_argument("--project", required=True, help="Project name under _plans/")
+    p_handoff = sub.add_parser("handoff", help="Ensure and print HANDOFF.md for a project")
+    p_handoff.add_argument("--project", required=True, help="Project name under AI_PLANS_ROOT")
     p_handoff.add_argument("--init", action="store_true", help="Initialize if missing")
 
     p_run = sub.add_parser("run", help="Run a delegated task via codex or gemini (agy)")
     p_run.add_argument("--cwd", required=True, help="Target repository/working directory")
     p_run.add_argument("--task", required=True, help="Task brief for the worker")
     p_run.add_argument("--worker", choices=["auto", "codex", "gemini"], default="auto")
-    p_run.add_argument("--model", default=None, help="Optional model override")
+    p_run.add_argument("--tier", choices=list(VALID_TIERS), default="standard", help="Model tier: standard (Sol/Hydrogen) or deep (Astra/Neon)")
+    p_run.add_argument("--effort", choices=list(VALID_EFFORTS), default=None, help="Reasoning effort override (low|medium|high)")
+    p_run.add_argument("--model", default=None, help="Optional explicit model override")
     p_run.add_argument("--plan", default=None, help="Optional plan file path")
-    p_run.add_argument("--project", default=None, help="Project name under _plans/ (defaults to cwd folder name)")
+    p_run.add_argument("--project", default=None, help="Project name under AI_PLANS_ROOT (defaults to cwd folder name)")
     p_run.add_argument("--mode", choices=["write", "review"], default="write")
     p_run.add_argument("--timeout", type=int, default=600, help="Timeout in seconds (default 600)")
 
