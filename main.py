@@ -67,8 +67,8 @@ def _print_summary(db: UsageDB, cfg: dict | None = None) -> None:
     print("=== AI Usage Remaining (5h & 7d % left) ===")
     for key, label in (
         ("claude_code", "Claude Code"),
-        ("antigravity_gemini", "Antigravity · Gemini"),
-        ("antigravity_partner", "Antigravity · Partner"),
+        ("antigravity_gemini", "Antigravity (Gemini)"),
+        ("antigravity_partner", "Antigravity (Partner)"),
     ):
         st = providers[key]
         lim = limits.get(key) or DEFAULT_LIMITS[key]

@@ -476,6 +476,56 @@ class TestParsersAndDB(unittest.TestCase):
             self.assertAlmostEqual(dual["providers"]["claude_code"]["w_5h"], 200.0)
             self.assertEqual(dual["providers"]["claude_code"]["resets_5h_at"], anc_5h)
 
+    def test_advisor_usage_only_and_preference(self) -> None:
+        from advisor import _round_split_to_100, compute_advice
+
+        now = 1_800_000_000
+
+        # 1. Claude low 7d (9%) despite high 5h (88%) -> protect Claude, pick Codex/AG first
+        pools1 = {
+            "claude_code": {"label": "Claude Code", "short": "Claude", "rem_5h": 88.0, "rem_7d": 9.0, "resets_5h_at": now + 9000, "resets_7d_at": now + 75600},
+            "codex": {"label": "Codex", "short": "Codex", "rem_5h": 100.0, "rem_7d": 100.0, "resets_5h_at": now + 17000, "resets_7d_at": now + 600000},
+            "antigravity_gemini": {"label": "Antigravity (Gemini)", "short": "AG Gemini", "rem_5h": 75.0, "rem_7d": 93.0, "resets_5h_at": now + 9900, "resets_7d_at": now + 590000},
+            "antigravity_partner": {"label": "Antigravity (Partner)", "short": "AG Partner", "rem_5h": 98.0, "rem_7d": 99.0, "resets_5h_at": now + 9700, "resets_7d_at": now + 590000},
+        }
+        adv1 = compute_advice(pools1, now_ts=now, preferred="claude_code")
+        self.assertNotIn("Claude", adv1["spend_first"])
+        self.assertIn("Save Claude", adv1["watch_out"])
+        self.assertIn("Codex", adv1["spend_first"])
+        self.assertNotIn("·", adv1["spend_first"])
+        self.assertNotIn("·", adv1["watch_out"])
+        self.assertNotIn("·", adv1["split_line"])
+
+        # 2. All pools at 100% -> Claude Code preferred first, split sums to 100%
+        pools2 = {
+            "claude_code": {"label": "Claude Code", "short": "Claude", "rem_5h": 100.0, "rem_7d": 100.0, "resets_5h_at": None, "resets_7d_at": now + 500000},
+            "codex": {"label": "Codex", "short": "Codex", "rem_5h": 100.0, "rem_7d": 100.0, "resets_5h_at": None, "resets_7d_at": now + 500000},
+            "antigravity_gemini": {"label": "Antigravity (Gemini)", "short": "AG Gemini", "rem_5h": 100.0, "rem_7d": 100.0, "resets_5h_at": None, "resets_7d_at": None},
+            "antigravity_partner": {"label": "Antigravity (Partner)", "short": "AG Partner", "rem_5h": 100.0, "rem_7d": 100.0, "resets_5h_at": None, "resets_7d_at": None},
+        }
+        adv2 = compute_advice(pools2, now_ts=now, preferred="claude_code")
+        self.assertTrue(adv2["spend_first"].startswith("Claude Code (preferred)"))
+        split2 = _round_split_to_100({"a": 125.0, "b": 100.0, "c": 100.0, "d": 100.0})
+        self.assertEqual(sum(split2.values()), 100)
+
+        # 3. Expiring 5h window (1h left, 80% 5h, 80% 7d) receives expiring bonus
+        pools3 = {
+            "claude_code": {"label": "Claude Code", "short": "Claude", "rem_5h": 80.0, "rem_7d": 80.0, "resets_5h_at": now + 14400, "resets_7d_at": now + 500000},
+            "codex": {"label": "Codex", "short": "Codex", "rem_5h": 80.0, "rem_7d": 80.0, "resets_5h_at": now + 3600, "resets_7d_at": now + 500000},
+        }
+        adv3 = compute_advice(pools3, now_ts=now, preferred="claude_code")
+        self.assertTrue(adv3["spend_first"].startswith("Codex"))
+        self.assertIn("Codex 5h resets", adv3["watch_out"])
+
+        # 4. All pools exhausted (0%) -> safe fallback with no division error
+        pools4 = {
+            "claude_code": {"label": "Claude Code", "short": "Claude", "rem_5h": 0.0, "rem_7d": 0.0, "resets_5h_at": now + 3600, "resets_7d_at": now + 86400},
+            "codex": {"label": "Codex", "short": "Codex", "rem_5h": 0.0, "rem_7d": 0.0, "resets_5h_at": now + 3600, "resets_7d_at": now + 86400},
+        }
+        adv4 = compute_advice(pools4, now_ts=now, preferred="claude_code")
+        self.assertEqual(adv4["spend_first"], "None — wait for reset")
+        self.assertIn("exhausted", adv4["split_line"])
+
 
 if __name__ == "__main__":
     unittest.main()

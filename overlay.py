@@ -12,6 +12,7 @@ import time
 import tkinter as tk
 from typing import Any
 
+from advisor import compute_advice
 from config import (
     DATA_DIR,
     DEFAULT_LIMITS,
@@ -39,6 +40,7 @@ ACCENT_CLAUDE = "#E88D67"
 ACCENT_CODEX = "#34D399"
 ACCENT_AG_GEMINI = "#60A5FA"
 ACCENT_AG_PARTNER = "#A78BFA"
+ACCENT_ADVISOR = "#38BDF8"
 ACCENT_WARN = "#FBBF24"
 ACCENT_DANGER = "#F87171"
 
@@ -52,8 +54,8 @@ DWMWCP_ROUND = 2
 PROVIDER_CARDS = (
     ("claude_code", "Claude Code", ACCENT_CLAUDE, False),
     ("codex", "Codex", ACCENT_CODEX, True),
-    ("antigravity_gemini", "Antigravity · Gemini", ACCENT_AG_GEMINI, False),
-    ("antigravity_partner", "Antigravity · Partner", ACCENT_AG_PARTNER, False),
+    ("antigravity_gemini", "Antigravity (Gemini)", ACCENT_AG_GEMINI, False),
+    ("antigravity_partner", "Antigravity (Partner)", ACCENT_AG_PARTNER, False),
 )
 
 
@@ -127,6 +129,7 @@ class UsageOverlayApp:
         self.root.attributes("-alpha", float(cfg.get("opacity", 0.95)))
 
         self._visible = not start_minimized
+        self._advisor_open = bool(cfg.get("show_advisor", False))
         self._settings_open = False
         self._sync_in_progress = False
         self._last_synced_at: int | None = None
@@ -178,11 +181,13 @@ class UsageOverlayApp:
         right_hdr = tk.Frame(self.header, bg=BG_MAIN)
         right_hdr.pack(side="right")
 
+        self.btn_advisor = self._make_icon_btn(right_hdr, "✦", self.toggle_advisor)
         self.btn_refresh = self._make_icon_btn(right_hdr, "↻", self.trigger_sync)
         self.btn_top = self._make_icon_btn(right_hdr, "📌", self.toggle_topmost)
         self.btn_settings = self._make_icon_btn(right_hdr, "⚙", self.toggle_settings)
         self.btn_close = self._make_icon_btn(right_hdr, "✕", self.hide_overlay)
         self._update_topmost_btn_style()
+        self._update_advisor_btn_style()
 
         for widget in (self.header, left_hdr, self.status_dot, self.title_lbl, self.sync_lbl):
             widget.bind("<ButtonPress-1>", self._on_drag_start)
@@ -196,6 +201,12 @@ class UsageOverlayApp:
 
         for key, title, accent, _is_live in PROVIDER_CARDS:
             self._cards[key] = self._build_percent_card(self.cards_frame, title, accent)
+
+        # Collapsible Usage Advisor card (toggled by ✦)
+        self.advisor_frame = tk.Frame(self.container, bg=BG_CARD)
+        self._build_advisor_panel()
+        if self._advisor_open:
+            self.advisor_frame.pack(fill="x", padx=12, pady=(0, 7))
 
         # Collapsible settings & calibration drawer (hidden initially)
         self.settings_frame = tk.Frame(self.container, bg=BG_CARD)
@@ -240,6 +251,8 @@ class UsageOverlayApp:
         return lbl
 
     def _btn_rest_fg(self, lbl: tk.Label) -> str:
+        if lbl is self.btn_advisor and self._advisor_open:
+            return ACCENT_ADVISOR
         if lbl is self.btn_top and self.cfg.get("always_on_top", True):
             return ACCENT_AG_GEMINI
         if lbl is self.btn_settings and self._settings_open:
@@ -248,6 +261,29 @@ class UsageOverlayApp:
 
     def _update_topmost_btn_style(self) -> None:
         self.btn_top.configure(fg=ACCENT_AG_GEMINI if self.cfg.get("always_on_top", True) else FG_MUTED)
+
+    def _update_advisor_btn_style(self) -> None:
+        self.btn_advisor.configure(fg=ACCENT_ADVISOR if self._advisor_open else FG_MUTED)
+
+    def _build_advisor_panel(self) -> None:
+        stripe = tk.Frame(self.advisor_frame, bg=ACCENT_ADVISOR, width=3)
+        stripe.pack(side="left", fill="y")
+
+        body = tk.Frame(self.advisor_frame, bg=BG_CARD)
+        body.pack(side="left", fill="both", expand=True, padx=10, pady=7)
+
+        self.adv_first_lbl = self._make_advisor_row(body, "Use first:", FG_TEXT, bold=True)
+        self.adv_watch_lbl = self._make_advisor_row(body, "Watch out:", ACCENT_WARN, bold=False)
+        self.adv_split_lbl = self._make_advisor_row(body, "Split:", FG_MUTED, bold=False)
+
+    def _make_advisor_row(self, parent: tk.Widget, key_text: str, fg: str, bold: bool) -> tk.Label:
+        row = tk.Frame(parent, bg=BG_CARD)
+        row.pack(fill="x", pady=1)
+        tk.Label(row, text=key_text, font=(FONT_FAMILY, 7, "bold"), fg=FG_DIM, bg=BG_CARD, width=9, anchor="nw").pack(side="left")
+        font_spec = (FONT_FAMILY, 8, "bold") if bold else (FONT_FAMILY, 8)
+        val = tk.Label(row, text="—", font=font_spec, fg=fg, bg=BG_CARD, anchor="w", justify="left", wraplength=250)
+        val.pack(side="left", fill="x", expand=True)
+        return val
 
     def _make_bar_row(self, parent: tk.Widget, label_text: str) -> tuple[tk.Canvas, tk.Label]:
         row = tk.Frame(parent, bg=BG_CARD)
@@ -513,12 +549,13 @@ class UsageOverlayApp:
         calibrated = self.cfg.get("calibrated") or {}
 
         tip_parts: list[str] = []
+        advice_pools: dict[str, dict[str, Any]] = {}
 
         # Estimated / calibrated pools: Claude Code, Antigravity Gemini, Antigravity Partner
-        for key, short_name in (
-            ("claude_code", "Claude"),
-            ("antigravity_gemini", "AG-G"),
-            ("antigravity_partner", "AG-P"),
+        for key, short_name, full_label in (
+            ("claude_code", "Claude", "Claude Code"),
+            ("antigravity_gemini", "AG Gemini", "Antigravity (Gemini)"),
+            ("antigravity_partner", "AG Partner", "Antigravity (Partner)"),
         ):
             st = providers[key]
             card = self._cards[key]
@@ -552,7 +589,15 @@ class UsageOverlayApp:
             else:
                 card["val_7d"].configure(text="100%")
 
-            tip_parts.append(f"{short_name} {rem_5h:.0f}%/{rem_7d:.0f}%")
+            tip_parts.append(f"{short_name.replace(' ', '-')} {rem_5h:.0f}%/{rem_7d:.0f}%")
+            advice_pools[key] = {
+                "label": full_label,
+                "short": short_name,
+                "rem_5h": rem_5h,
+                "rem_7d": rem_7d,
+                "resets_5h_at": st["resets_5h_at"],
+                "resets_7d_at": st["resets_7d_at"],
+            }
 
         # Codex (official live server percentages -> % remaining)
         cc = self._cards["codex"]
@@ -577,6 +622,8 @@ class UsageOverlayApp:
                 cc["val_7d"].configure(text=f"{s_rem:.0f}% · {s_rst}")
             self._set_bar(cc["bar_7d"], s_rem, ACCENT_CODEX)
             codex_tip = f"Codex {p_rem:.0f}%/{s_rem:.0f}%"
+            codex_r5 = None if rl["primary_expired"] else rl["primary_resets_at"]
+            codex_r7 = None if rl["secondary_expired"] else rl["secondary_resets_at"]
         else:
             cc["badge"].configure(text="Live", fg=FG_MUTED)
             cc["val_5h"].configure(text="100%")
@@ -584,6 +631,21 @@ class UsageOverlayApp:
             self._set_bar(cc["bar_5h"], 100.0, ACCENT_CODEX)
             self._set_bar(cc["bar_7d"], 100.0, ACCENT_CODEX)
             codex_tip = "Codex 100%/100%"
+            p_rem, s_rem = 100.0, 100.0
+            codex_r5, codex_r7 = None, None
+
+        advice_pools["codex"] = {
+            "label": "Codex",
+            "short": "Codex",
+            "rem_5h": p_rem,
+            "rem_7d": s_rem,
+            "resets_5h_at": codex_r5,
+            "resets_7d_at": codex_r7,
+        }
+        advice = compute_advice(advice_pools, now_ts=now_ts, preferred="claude_code")
+        self.adv_first_lbl.configure(text=advice["spend_first"])
+        self.adv_watch_lbl.configure(text=advice["watch_out"])
+        self.adv_split_lbl.configure(text=advice["split_line"])
 
         self._update_sync_label(now_ts)
 
@@ -724,6 +786,18 @@ class UsageOverlayApp:
         self._update_topmost_btn_style()
         save_config(self.cfg)
 
+    def toggle_advisor(self) -> None:
+        self._advisor_open = not self._advisor_open
+        self.cfg["show_advisor"] = self._advisor_open
+        save_config(self.cfg)
+        if self._advisor_open:
+            anchor = self.settings_frame if self._settings_open else self.footer
+            self.advisor_frame.pack(fill="x", padx=12, pady=(0, 7), before=anchor)
+        else:
+            self.advisor_frame.pack_forget()
+        self._update_advisor_btn_style()
+        self._reposition_if_docked()
+
     def toggle_settings(self) -> None:
         self._settings_open = not self._settings_open
         if self._settings_open:
@@ -757,6 +831,8 @@ class UsageOverlayApp:
             is_visible_cb=lambda: self._visible,
             is_topmost_cb=lambda: bool(self.cfg.get("always_on_top", True)),
             is_startup_cb=is_startup_enabled,
+            on_toggle_advisor=lambda: self.root.after(0, self.toggle_advisor),
+            is_advisor_cb=lambda: self._advisor_open,
         )
         self.tray.start()
 
