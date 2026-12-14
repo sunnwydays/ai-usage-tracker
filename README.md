@@ -13,6 +13,12 @@ Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) `Pillo
 | :---: | :---: |
 | ![AI Usage Tracker Overlay](docs/screenshots/overlay.png) | ![Calibration and Settings Drawer](docs/screenshots/settings.png) |
 
+| Task Queue Window |
+| :---: |
+| ![Task queue window with two queued Claude tasks and the first one selected](docs/screenshots/queue.png) |
+
+*The task queue: add a task, set quota reserves, and follow queued tasks and run history.*
+
 ## Setup on a New Device
 
 1. **Configure `.env` (optional, recommended):**
