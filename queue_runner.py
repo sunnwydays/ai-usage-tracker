@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import signal
 import subprocess
 import time
@@ -83,6 +85,20 @@ def _changes(worktree: Path, base: str) -> str:
     return "Worktree changes\n" + "\n".join(lines[:12]) + remainder
 
 
+def _copy_referenced_plans(source: Path, destination: Path, prompt: str) -> None:
+    """Include named local plan files absent from the detached checkout."""
+    for name in re.findall(r"(?<![\w./\\])plans[/\\]([\w.-]+\.md)\b", prompt, re.IGNORECASE):
+        plan = source / "plans" / name
+        target = destination / "plans" / name
+        if target.exists() or not plan.is_file():
+            continue
+        if not plan.resolve().is_relative_to(source) or not target.resolve().is_relative_to(destination):
+            raise ValueError("Plan path leaves the project folder")
+        target.parent.mkdir(exist_ok=True)
+        with plan.open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
 def worker_binary(worker: str) -> str | None:
     finder = {
         "codex": delegate.find_codex_bin,
@@ -137,7 +153,9 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
             if add.returncode:
                 return "failed", f"Could not create worktree. {add.stderr.strip()}"
             worktree = target
+            source = cwd
             cwd = worktree / cwd.relative_to(root)
+            _copy_referenced_plans(source, cwd, task["prompt"])
 
         brief = run_dir / "brief.md"
         rule = (

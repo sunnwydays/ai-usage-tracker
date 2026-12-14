@@ -224,6 +224,8 @@ class UsageOverlayApp:
         self._queue_service = queue_service
         self._queue_window: tk.Toplevel | None = None
         self._queue_pools: dict = {}
+        self._chat_sessions: list[dict] = []
+        self._chat_stops = set()
         self.cfg = cfg
         self.start_minimized = start_minimized
         self._overlay_mode = bool(cfg.get("overlay_mode", True))
@@ -1130,8 +1132,20 @@ class UsageOverlayApp:
         sessions = read_claude_sessions(
             self._claude_status_dir,
             now_ts=now_ts,
-            done_ttl_sec=done_ttl_sec,
+            done_ttl_sec=float("inf") if initial and self._queue_service else done_ttl_sec,
         )
+        if self._queue_service:
+            stops = {(s["provider"], s["session_id"], s["updated_at_ms"])
+                     for s in sessions if s["status"] == "done" and s["event"] == "Stop"}
+            if stops - self._chat_stops and self._queue_service.queue.observe_completions(sessions):
+                if not initial:
+                    self.trigger_sync()
+            self._chat_stops = stops
+            if initial:
+                # Recover a retained Stop from downtime without reviving expired alerts.
+                sessions = [s for s in sessions if s["status"] == "working"
+                            or s["updated_at_ms"] >= (now_ts - done_ttl_sec) * 1000]
+            self._chat_sessions = sessions
 
         auto_dismiss_focus = bool(self.cfg.get("notify_auto_dismiss_on_focus", False))
         fg_info = get_foreground_window_info() if auto_dismiss_focus else None
@@ -1416,7 +1430,7 @@ class UsageOverlayApp:
         if self._queue_window is None or not self._queue_window.winfo_exists():
             self._queue_window = QueueWindow(
                 self.root, self._queue_service.queue, lambda: {} if self._last_errors else self._queue_pools,
-                on_change=self.trigger_sync,
+                on_change=self.trigger_sync, get_sessions=lambda: self._chat_sessions,
             )
         self._queue_window.deiconify()
         self._queue_window.lift()

@@ -63,8 +63,22 @@ class QueueServiceTests(unittest.TestCase):
                 window._update_worker("Auto")
                 self.assertEqual(window.model_entry.cget("state"), "disabled")
                 window.prompt.insert("1.0", "Review the folder")
+                session = dict(provider="claude_code", status="working", session_id="chat-a",
+                               project="Demo", updated_at_ms=int(time.time()*1000)-1000)
+                status = self.root / "status" / "chat-a.json"
+                status.write_text(json.dumps(session))
+                app._poll_claude_status()
+                window.schedule.set("After chat finishes")
+                window._update_schedule()
+                window.chat_choice.set(next(iter(window.chats)))
                 window._add_task()
                 app._can_dispatch = True
+                app._on_sync_done({"errors": []})
+                run.assert_not_called()
+                session.update(status="done", event="Stop", updated_at_ms=int(time.time()*1000))
+                status.write_text(json.dumps(session))
+                with patch("overlay.play_notification_sound"):
+                    app._poll_claude_status()
                 app._on_sync_done({"errors": ["sync failed"]})
                 run.assert_not_called()
                 app._on_sync_done({"errors": []})

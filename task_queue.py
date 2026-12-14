@@ -15,7 +15,7 @@ from advisor import compute_advice
 
 RESET_SCHEDULES = {"reset", "every_reset"}
 PROVIDERS = ("codex", "claude", "gemini")
-SCHEDULES = RESET_SCHEDULES | {"available", "daily", "after"}
+SCHEDULES = RESET_SCHEDULES | {"available", "daily", "after", "chat"}
 
 
 def _candidates(worker: str, pools: dict) -> dict:
@@ -70,6 +70,13 @@ class TaskQueue:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_running_task
                     ON tasks(status) WHERE status = 'running';
+                CREATE TABLE IF NOT EXISTS chat_waits (
+                    task_id INTEGER PRIMARY KEY REFERENCES tasks(id),
+                    provider TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    started_ms INTEGER NOT NULL,
+                    label TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS task_history (
                     id INTEGER PRIMARY KEY,
                     task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -144,6 +151,7 @@ class TaskQueue:
     def add(
         self, *, cwd: str, prompt: str, worker: str, mode: str, schedule: str,
         model: str = "", after_id: int | None = None, daily_time: str = "",
+        chat: dict | None = None,
         pools: dict, now: int,
     ) -> int:
         if worker not in (*PROVIDERS, "auto") or mode not in ("review", "write"):
@@ -160,6 +168,12 @@ class TaskQueue:
             raise ValueError("Choose a specific worker to override its model")
 
         due_at = None
+        if schedule == "chat" and not (
+            isinstance(chat, dict) and chat.get("status") in ("working", "needs_input")
+            and all(isinstance(chat.get(k), str) and chat[k] for k in ("provider", "session_id", "label"))
+            and type(chat.get("updated_at_ms")) is int and 0 < chat["updated_at_ms"] < 2**63
+        ):
+            raise ValueError("Select a running chat first.")
         if schedule in RESET_SCHEDULES:
             due_at = self._reset_due(worker, pools, now)
         elif schedule == "daily":
@@ -183,7 +197,32 @@ class TaskQueue:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (cwd, prompt, worker, mode, model, schedule, due_at, after_id, daily_time, now),
             )
-            return int(cursor.lastrowid)
+            task_id = int(cursor.lastrowid)
+            if schedule == "chat":
+                # Older tracker processes must not claim a new, unfamiliar schedule.
+                con.execute("UPDATE tasks SET status = 'waiting' WHERE id = ?", (task_id,))
+                con.execute(
+                    "INSERT INTO chat_waits (task_id, provider, session_id, started_ms, label) VALUES (?,?,?,?,?)",
+                    (task_id, chat["provider"], chat["session_id"], chat["updated_at_ms"], chat["label"]),
+                )
+            return task_id
+
+    def observe_completions(self, sessions: list[dict]) -> bool:
+        """Latch a matching Stop even while paused or waiting for quota."""
+        events = [
+            (s["updated_at_ms"] // 1000, s["provider"], s["session_id"], s["updated_at_ms"])
+            for s in sessions if s["status"] == "done" and s.get("event") == "Stop"
+        ]
+        if not events:
+            return False
+        with self._connect(write=True) as con:
+            return con.executemany(
+                """UPDATE tasks SET due_at = ?, status = 'queued'
+                   WHERE schedule = 'chat' AND status = 'waiting'
+                   AND id IN (SELECT task_id FROM chat_waits
+                              WHERE provider = ? AND session_id = ? AND started_ms < ?)""",
+                events,
+            ).rowcount > 0
 
     def claim(self, pools: dict, now: int) -> dict | None:
         with self._connect(write=True) as con:
@@ -259,7 +298,7 @@ class TaskQueue:
             task = con.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if task and task["status"] == "running":
                 con.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (task_id,))
-            elif task and task["status"] == "queued":
+            elif task and task["status"] in ("queued", "waiting"):
                 self._complete(con, task, "cancelled", "Cancelled", int(time.time()))
 
     def cancelled(self, task_id: int) -> bool:
@@ -283,7 +322,8 @@ class TaskQueue:
             return [
                 dict(row) for row in con.execute(
                     """SELECT id, cwd, prompt, worker, mode, model, schedule, status, due_at,
-                              after_id, daily_time, result, cancel_requested FROM tasks ORDER BY id"""
+                              after_id, daily_time, result, cancel_requested, label AS chat_label
+                       FROM tasks LEFT JOIN chat_waits ON task_id = id ORDER BY id"""
                 )
             ]
 

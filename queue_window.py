@@ -28,6 +28,7 @@ SCHEDULES = {
     "Every 5h reset": "every_reset",
     "Daily": "daily",
     "After task succeeds": "after",
+    "After chat finishes": "chat",
 }
 
 
@@ -36,12 +37,15 @@ def _local_time(timestamp: int | None) -> str:
 
 
 class QueueWindow(tk.Toplevel):
-    def __init__(self, parent, queue, get_pools, *, on_change=None):
+    def __init__(self, parent, queue, get_pools, *, on_change=None, get_sessions=lambda: []):
         super().__init__(parent, background=BG)
         self.title("AI Usage Tracker · Task queue")
         self.queue = queue
         self.get_pools = get_pools
         self.on_change = on_change
+        self.get_sessions = get_sessions
+        self.chats = {}
+        self.chat_choice = tk.StringVar(self, "Select a running chat")
         self.scale = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
         self.minsize(self._px(640), self._px(640))
         self.geometry(f"{self._px(780)}x{self._px(700)}")
@@ -163,6 +167,7 @@ class QueueWindow(tk.Toplevel):
         self.extra_label.pack(side="left", padx=(0, gap))
         self.daily_input = self._entry(self.schedule_extra, self.daily, 7)
         self.after_input = self._entry(self.schedule_extra, self.after_task, 7)
+        self.chat_input = self._choice(self.schedule_extra, self.chat_choice, [""], None, 50)
 
         self._label(card, "Task prompt").grid(row=4, column=0, sticky="w")
         self._button(card, "Load Markdown…", self._load_prompt).grid(row=4, column=2, sticky="e")
@@ -255,6 +260,7 @@ class QueueWindow(tk.Toplevel):
     def _update_schedule(self, _value=None):
         self.daily_input.pack_forget()
         self.after_input.pack_forget()
+        self.chat_input.pack_forget()
         schedule = SCHEDULES[self.schedule.get()]
         if schedule == "daily":
             self.extra_label.configure(text="Local time (HH:MM)")
@@ -262,10 +268,36 @@ class QueueWindow(tk.Toplevel):
         elif schedule == "after":
             self.extra_label.configure(text="Predecessor task ID")
             self.after_input.pack(side="left")
+        elif schedule == "chat":
+            self.extra_label.configure(text="Wait for")
+            self._refresh_chats()
+            self.chat_input.pack(side="left", fill="x", expand=True)
         else:
             self.schedule_extra.grid_remove()
             return
         self.schedule_extra.grid()
+
+    def _refresh_chats(self):
+        chats = {}
+        for session in self.get_sessions():
+            if session["status"] not in ("working", "needs_input"):
+                continue
+            provider = {"claude_code": "Claude", "codex": "Codex"}.get(session["provider"], "Antigravity")
+            title = session.get("title") or session["project"]
+            label = f'{provider} · {session["project"]} · {session["session_id"][:8]}'
+            if title != session["project"]:
+                label += f" · {title[:55]}"
+            chats[label] = dict(session, label=label)
+        if chats == self.chats and chats:
+            return
+        menu = self.chat_input["menu"]
+        menu.delete(0, "end")
+        for label in chats:
+            menu.add_command(label=label, command=lambda value=label: self.chat_choice.set(value))
+        if self.chat_choice.get() not in chats:
+            self.chat_choice.set("Select a running chat" if chats else "No active chats detected")
+        self.chat_input.configure(state="normal" if chats else "disabled")
+        self.chats = chats
 
     def _update_worker(self, worker):
         self.model_entry.configure(state="disabled" if worker == "Auto" else "normal")
@@ -294,9 +326,12 @@ class QueueWindow(tk.Toplevel):
                 cwd=str(cwd), prompt=self.prompt.get("1.0", "end-1c").strip(),
                 worker=self.worker.get().lower(), mode=MODES[self.mode.get()],
                 model=self.model.get().strip(), schedule=schedule, after_id=after_id,
+                chat=self.chats.get(self.chat_choice.get()) if schedule == "chat" else None,
                 daily_time=self.daily.get().strip() if schedule == "daily" else "",
                 pools=self.get_pools(), now=int(time.time()),
             )
+            if schedule == "chat":
+                self.queue.observe_completions(self.get_sessions())
         except (OSError, OverflowError, ValueError) as exc:
             messagebox.showerror("Unable to queue task", str(exc), parent=self)
             return
@@ -353,6 +388,8 @@ class QueueWindow(tk.Toplevel):
         return records[selection[0]] if selection else None
 
     def _waiting_reason(self, task):
+        if task["status"] == "waiting":
+            return "Waiting for the selected chat to finish"
         if task["status"] != "queued":
             return ""
         if self.paused:
@@ -385,7 +422,7 @@ class QueueWindow(tk.Toplevel):
         task = self._selected_record(self.task_list, self.tasks)
         run = self._selected_record(self.history_list, self.history)
         self.cancel_button.configure(
-            state="normal" if task and task["status"] in {"queued", "running"}
+            state="normal" if task and task["status"] in {"waiting", "queued", "running"}
             and not task.get("cancel_requested") else "disabled",
         )
         title = "Task details"
@@ -393,6 +430,8 @@ class QueueWindow(tk.Toplevel):
             title = f'Task #{task["id"]} · {task["status"].capitalize()}'
             schedule = next(label for label, value in SCHEDULES.items() if value == task["schedule"])
             timing = ""
+            if task.get("chat_label"):
+                timing = f' · {task["chat_label"]}'
             if task.get("after_id"):
                 timing = f' · Task #{task["after_id"]}'
             elif task.get("daily_time"):
@@ -441,6 +480,8 @@ class QueueWindow(tk.Toplevel):
         widget.yview_moveto(scroll)
 
     def refresh(self):
+        if SCHEDULES[self.schedule.get()] == "chat":
+            self._refresh_chats()
         settings = self.queue.settings()
         self.paused = settings["paused"]
         self.pause_button.configure(text="Resume queue" if self.paused else "Pause queue")

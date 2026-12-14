@@ -29,6 +29,31 @@ class TestTaskQueue(unittest.TestCase):
                       mode="review", schedule="available", pools=pools(), now=NOW)
         return self.queue.add(**(fields | kwargs))
 
+    def test_chat_requires_new_stop_for_selected_provider_and_session(self):
+        chat = dict(provider="claude_code", session_id="a", status="working",
+                    updated_at_ms=NOW * 1000, label="Claude · demo")
+        with self.assertRaises(ValueError):
+            self.add(schedule="chat")
+        task_id = self.add(schedule="chat", chat=chat)
+        queue = TaskQueue(self.path)
+        stop = dict(chat, status="done", event="Stop", updated_at_ms=NOW * 1000 + 10)
+        self.assertFalse(queue.observe_completions([
+            dict(stop, session_id="b"), dict(stop, provider="codex"),
+            dict(stop, updated_at_ms=NOW * 1000), dict(stop, status="needs_input"),
+            dict(stop, event="Notification"),
+        ]))
+        self.assertIsNone(queue.claim(pools(), NOW + 10))
+        queue.set_paused(True)
+        self.assertTrue(queue.observe_completions([stop]))
+        self.assertFalse(queue.observe_completions([stop]))
+        self.assertIsNone(queue.claim(pools(), NOW + 10))
+        queue.set_paused(False)
+        self.assertIsNone(queue.claim(pools(weekly=0), NOW + 10))
+        self.assertEqual(queue.tasks()[0]["chat_label"], chat["label"])
+        self.assertEqual(queue.claim(pools(), NOW + 10)["id"], task_id)
+        queue.finish(task_id, "done", "OK", NOW + 11)
+        self.assertIsNone(queue.claim(pools(), NOW + 12))
+
     def test_auto_waits_for_installed_worker_above_both_reserves(self):
         self.add(worker="auto")
         usage = pools(100, 100)

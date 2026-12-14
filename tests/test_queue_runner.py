@@ -67,9 +67,15 @@ class QueueRunnerTests(unittest.TestCase):
         self.git("add", ".")
         self.git("-c", "user.name=Queue Test", "-c", "user.email=queue@example.com", "commit", "-m", "base")
         tracked.write_text("uncommitted", encoding="utf-8")
-        self.task.update(mode="write", cwd=str(tracked.parent))
+        plans = tracked.parent / "plans"
+        plans.mkdir()
+        (plans / "110_story.md").write_text("Plan 110")
+        (plans / "other.md").write_text("Other plan")
+        self.task.update(mode="write", cwd=str(tracked.parent), prompt=r"do plans\110_story.md")
         status, result = self.launch(
             "from pathlib import Path; source = Path('tracked.txt'); "
+            "assert Path('plans/110_story.md').read_text() == 'Plan 110'; "
+            "assert not Path('plans/other.md').exists(); "
             "assert source.read_text() == 'HEAD'; source.write_text('edited'); print('Done')"
         )
         self.assertEqual(status, "done", result)

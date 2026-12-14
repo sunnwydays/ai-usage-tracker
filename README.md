@@ -91,12 +91,15 @@ For Auto reset schedules, the earliest known 5-hour reset among installed provid
 | Every 5h reset | Repeats once per observed reset. |
 | Daily | Runs at the chosen local time. Missed runs catch up once. |
 | After task succeeds | Enter the earlier task's ID. Any successful run of that task unlocks this one. |
+| After chat finishes | Select a running chat by provider, project, and session ID. Its next completion unlocks this task once, subject to pause and quota checks. |
+
+For example, select **Codex** and **After chat finishes**, then pick the Claude chat working on the previous plan. The tracker listens to the same local `Stop` hook that powers the overlay. A permission request, disappearing chat, or another tab finishing won't release the task. A stop means the turn ended. It doesn't verify the work succeeded or was committed. Keep the tracker running so it sees the event before another turn overwrites it. On restart it checks retained completion records.
 
 Keep the PC awake and the tracker running. Minimizing to the tray works. The tracker checks for due tasks every 30 seconds and refreshes usage before starting one. It runs one eligible task at a time, oldest first.
 
 Both 5-hour and weekly remaining percentages must exceed the reserves (20% each by default). These checks govern starts. A running task can consume more than the reserve. Codex requires a recorded quota snapshot. Claude and Gemini use the overlay's estimates. Choose **Daily** to target a specific clock time.
 
-**Review** asks the worker to inspect the selected folder in its read-only or planning mode. **Write** starts a new detached Git worktree at the repository's committed HEAD for each run. Uncommitted edits and previous tasks' worktrees are excluded. Review the worktree shown in **Run history** before integrating changes. Use only trusted projects and prompts. Workers use your local CLI sign-ins and permissions.
+**Review** asks the worker to inspect the selected folder in its read-only or planning mode. **Write** starts a new detached Git worktree at the repository's committed HEAD at launch. If the prompt names a local file such as `plans/110_story_by_default.md` or `plans\110_story_by_default.md`, the runner copies that file when absent from the checkout. Other uncommitted edits and previous tasks' worktrees are excluded. Review the worktree shown in **Run history** before integrating changes. Use only trusted projects and prompts. Workers use your local CLI sign-ins and permissions.
 
 **Pause queue** blocks new launches. **Cancel task** stops the selected task, including future repeats. Quitting stops the current run. Interrupted work requires review and manual resubmission. Runs time out after 10 minutes. The optional Windows sync job does not launch workers or wake the computer.
 
