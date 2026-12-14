@@ -1,11 +1,11 @@
 # AI Usage Tracker & Task Router
 
-A lightweight, zero-pip-install Windows 10/11 toolkit with two parts:
+A lightweight Windows 10/11 toolkit with two parts:
 
 1. **Taskbar Usage Overlay (`main.py` / `overlay.py` / `tray.py` / `advisor.py` / `claude_status.py`):** Shows a compact **Today's Tank** daily budget strip, weekly pace tick marks, **5-hour / 7-day % remaining** across **Claude Code**, **Codex**, **Antigravity (Gemini)**, and **Antigravity (Partner)**, plus live **Done / Needs Input** completion alerts and Windows chimes with DPI-aware sizing and a toggleable usage-only advisor (`✦`).
 2. **General Programmer Router (`delegate.py` + `skills/delegate/SKILL.md`):** Lets **Claude Code** (your main home base) check live headroom and offload coding or review tasks to **Codex** (`codex.exe`) or **Antigravity** (`agy.exe`), while keeping shared plans and handoffs in one central folder configured via `.env`.
 
-Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) and `Pillow` for tray icon generation.
+Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) `Pillow` for tray icon generation, and `customtkinter` for the rounded dark UI. Install them with `pip install -r requirements.txt` (use the same Python that `pythonw.exe` launches).
 
 ## Screenshots
 

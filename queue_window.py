@@ -9,17 +9,12 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+import customtkinter as ctk
+
 from task_queue import LOCAL_START_FORMAT, select_worker
+import ui_theme as ui
+from ui_theme import ACTIVE, BG, FIELD, FONT, TEXT
 
-
-BG = "#0F1117"
-CARD = "#161A22"
-FIELD = "#1E2430"
-ACTIVE = "#2B3344"
-TEXT = "#F1F5F9"
-MUTED = "#A4AEBF"
-GREEN = "#34D399"
-FONT = "Segoe UI"
 
 WORKERS = {"Codex": "codex", "Claude": "claude", "Gemini": "gemini"}
 MODES = {"Write": "direct", "Write in worktree": "write", "Plan": "review"}
@@ -80,10 +75,10 @@ class QueueWindow(tk.Toplevel):
         self.chats = {}
         self.chat_choice = tk.StringVar(self, "Select a running chat")
         self.scale = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
-        self.minsize(self._px(640), self._px(640))
-        self.geometry(f"{self._px(780)}x{self._px(700)}")
+        self.minsize(self._px(640), self._px(700))
+        self.geometry(f"{self._px(780)}x{self._px(780)}")
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(3, weight=3)
+        self.rowconfigure(3, weight=2)
         self.rowconfigure(4, weight=2)
 
         self.cwd = tk.StringVar(self)
@@ -124,51 +119,30 @@ class QueueWindow(tk.Toplevel):
         return round(value * self.scale)
 
     def _card(self, row, sticky="ew"):
-        card = tk.Frame(self, bg=CARD, padx=self._px(12), pady=self._px(9))
-        card.grid(row=row, column=0, sticky=sticky, padx=self._px(14), pady=(0, self._px(8)))
-        return card
+        inner = ui.card(self)
+        inner.card.grid(row=row, column=0, sticky=sticky, padx=self._px(14), pady=(0, self._px(8)))
+        return inner
 
-    def _label(self, parent, text, *, color=MUTED, size=9, bold=False):
-        font = (FONT, size, "bold") if bold else (FONT, size)
-        return tk.Label(parent, text=text, bg=parent["bg"], fg=color, font=font, anchor="w")
+    def _frame(self, parent):
+        return ui.plain_frame(parent)
+
+    def _label(self, parent, text, *, color=ui.MUTED, size=9, bold=False):
+        return ui.label(parent, text, color=color, size=round(size * 4 / 3), bold=bold)
 
     def _button(self, parent, text, command, *, primary=False):
-        return tk.Button(
-            parent, text=text, command=command, relief="flat", borderwidth=0,
-            bg=GREEN if primary else FIELD, fg=BG if primary else TEXT,
-            activebackground="#6EE7B7" if primary else ACTIVE,
-            activeforeground=BG if primary else TEXT, disabledforeground=MUTED,
-            padx=self._px(9), pady=self._px(3), cursor="hand2", font=(FONT, 9),
-        )
+        return ui.button(parent, text, command, primary=primary)
 
     def _entry(self, parent, variable, width=None):
-        return tk.Entry(
-            parent, textvariable=variable, width=width, bg=FIELD, fg=TEXT,
-            insertbackground=TEXT, selectbackground=ACTIVE, relief="flat",
-            highlightthickness=1, highlightbackground=FIELD, highlightcolor=GREEN, font=(FONT, 10),
-        )
+        return ui.entry(parent, variable, (width or 12) * 9)
 
     def _choice(self, parent, variable, values, command, width):
-        widget = tk.OptionMenu(parent, variable, *values, command=command)
-        widget.configure(
-            width=width, anchor="w", bg=FIELD, fg=TEXT, activebackground=ACTIVE,
-            activeforeground=TEXT, highlightthickness=0, relief="flat", indicatoron=True,
-            borderwidth=0, font=(FONT, 9), cursor="hand2",
-        )
-        widget["menu"].configure(bg=FIELD, fg=TEXT, activebackground=ACTIVE, activeforeground=TEXT,
-                                 relief="flat", borderwidth=0, font=(FONT, 9))
-        return widget
+        return ui.option_menu(parent, variable, values, command, width * 9 + 30)
 
     def _text(self, parent, height):
-        return tk.Text(
-            parent, height=height, wrap="word", bg=FIELD, fg=TEXT, insertbackground=TEXT,
-            selectbackground=ACTIVE, relief="flat", borderwidth=0, font=(FONT, 10),
-            padx=self._px(7), pady=self._px(4), highlightthickness=1,
-            highlightbackground=FIELD, highlightcolor=GREEN,
-        )
+        return ui.textbox(parent, height * 20)
 
     def _build_header(self):
-        header = tk.Frame(self, bg=BG)
+        header = self._frame(self)
         header.grid(row=0, column=0, sticky="ew", padx=self._px(15), pady=self._px(10))
         header.columnconfigure(0, weight=1)
         self._label(header, "Task queue", color=TEXT, size=18, bold=True).grid(row=0, column=0, sticky="w")
@@ -185,7 +159,7 @@ class QueueWindow(tk.Toplevel):
         self._entry(card, self.cwd).grid(row=1, column=1, sticky="ew")
         self._button(card, "Browse…", self._choose_folder).grid(row=1, column=2, padx=(gap, 0), sticky="e")
 
-        options = tk.Frame(card, bg=CARD)
+        options = self._frame(card)
         options.grid(row=2, column=0, columnspan=3, sticky="ew", pady=gap)
         options.columnconfigure(2, weight=1)
         for column, label in enumerate(("Worker", "Mode", "Model (optional)", "Schedule")):
@@ -196,7 +170,7 @@ class QueueWindow(tk.Toplevel):
         self.model_entry = self._entry(options, self.model, 11)
         self.model_entry.grid(row=1, column=2, padx=(0, gap), sticky="ew")
         self._choice(options, self.schedule, SCHEDULES, self._update_schedule, 19).grid(row=1, column=3, sticky="e")
-        self.schedule_extra = tk.Frame(card, bg=CARD)
+        self.schedule_extra = self._frame(card)
         self.schedule_extra.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, gap))
         self.extra_label = self._label(self.schedule_extra, "")
         self.extra_label.pack(side="left", padx=(0, gap))
@@ -217,14 +191,14 @@ class QueueWindow(tk.Toplevel):
         card = self._card(2)
         gap = self._px(6)
         self._label(card, "Quota reserves", color=TEXT, size=10, bold=True).grid(row=0, column=0, sticky="w")
-        controls = tk.Frame(card, bg=CARD)
+        controls = self._frame(card)
         controls.grid(row=0, column=1, sticky="w", padx=(gap, 0))
         for label, variable in (("5h %", self.five), ("7d %", self.weekly)):
             self._label(controls, label).pack(side="left", padx=(gap, gap))
             self._entry(controls, variable, 5).pack(side="left")
         self._button(controls, "Save", self._save_reserves).pack(side="left", padx=(gap, 0))
 
-        quotas = tk.Frame(card, bg=CARD)
+        quotas = self._frame(card)
         quotas.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(gap, 0))
         self._label(quotas, "Remaining (5h / 7d)").grid(
             row=0, column=0, sticky="w", padx=(0, self._px(12)),
@@ -239,20 +213,25 @@ class QueueWindow(tk.Toplevel):
         card.columnconfigure((0, 1), weight=1, uniform="activity")
         card.rowconfigure(1, weight=1)
         for column, title in enumerate(("Tasks", "Run history")):
-            panel = tk.Frame(card, bg=CARD)
+            panel = self._frame(card)
             panel.grid(row=0, column=column, rowspan=2, sticky="nsew",
                        padx=(0, self._px(5)) if column == 0 else (self._px(5), 0))
             panel.rowconfigure(1, weight=1)
             panel.columnconfigure(0, weight=1)
             self._label(panel, title, color=TEXT, size=10, bold=True).grid(row=0, column=0, sticky="w")
+            box = ctk.CTkFrame(panel, fg_color=FIELD, corner_radius=ui.FIELD_RADIUS)
+            box.grid(row=1, column=0, sticky="nsew", pady=(self._px(4), 0))
+            box.rowconfigure(0, weight=1)
+            box.columnconfigure(0, weight=1)
             items = tk.Listbox(
-                panel, bg=FIELD, fg=TEXT, selectbackground=ACTIVE, selectforeground=TEXT,
-                relief="flat", borderwidth=0, highlightthickness=1, highlightbackground=FIELD,
-                highlightcolor=GREEN, height=4, exportselection=False, font=(FONT, 9),
+                box, bg=FIELD, fg=TEXT, selectbackground=ACTIVE, selectforeground=TEXT,
+                relief="flat", borderwidth=0, highlightthickness=0, activestyle="none",
+                height=4, exportselection=False, font=(FONT, 9),
             )
-            items.grid(row=1, column=0, sticky="nsew")
-            scrollbar = tk.Scrollbar(panel, command=items.yview)
-            scrollbar.grid(row=1, column=1, sticky="ns")
+            items.grid(row=0, column=0, sticky="nsew", padx=(self._px(8), 0), pady=self._px(6))
+            scrollbar = ctk.CTkScrollbar(box, command=items.yview, width=12, fg_color=FIELD,
+                                         button_color=ACTIVE, button_hover_color=ui.MUTED)
+            scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 3), pady=self._px(6))
             items.configure(yscrollcommand=scrollbar.set)
             items.bind("<<ListboxSelect>>", self._select_record)
             if column == 0:
@@ -265,17 +244,15 @@ class QueueWindow(tk.Toplevel):
         result_card.rowconfigure(1, weight=1)
         self.result_label = self._label(result_card, "Task details", color=TEXT, size=10, bold=True)
         self.result_label.grid(row=0, column=0, sticky="w")
-        actions = tk.Frame(result_card, bg=CARD)
+        actions = self._frame(result_card)
         actions.grid(row=0, column=1, sticky="e")
         self.reschedule_button = self._button(actions, "Reschedule…", self._reschedule)
         self.reschedule_button.pack(side="left", padx=self._px(5))
         self.cancel_button = self._button(actions, "Cancel task", self._cancel_task)
         self.cancel_button.pack(side="left")
         self.result = self._text(result_card, 4)
-        self.result.grid(row=1, column=0, sticky="nsew")
-        scrollbar = tk.Scrollbar(result_card, command=self.result.yview)
-        scrollbar.grid(row=1, column=1, sticky="ns")
-        self.result.configure(yscrollcommand=scrollbar.set, state="disabled")
+        self.result.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(self._px(4), 0))
+        self.result.configure(state="disabled")
 
     def _choose_folder(self):
         folder = filedialog.askdirectory(parent=self, initialdir=self.cwd.get() or None)
@@ -335,10 +312,7 @@ class QueueWindow(tk.Toplevel):
             chats[label] = dict(session, label=label)
         if chats == self.chats and chats:
             return
-        menu = self.chat_input["menu"]
-        menu.delete(0, "end")
-        for label in chats:
-            menu.add_command(label=label, command=lambda value=label: self.chat_choice.set(value))
+        self.chat_input.configure(values=list(chats) or [""])
         if self.chat_choice.get() not in chats:
             self.chat_choice.set("Select a running chat" if chats else "No active chats detected")
         self.chat_input.configure(state="normal" if chats else "disabled")
