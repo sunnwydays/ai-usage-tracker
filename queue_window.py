@@ -21,7 +21,7 @@ GREEN = "#34D399"
 FONT = "Segoe UI"
 
 WORKERS = {"Codex": "codex", "Claude": "claude", "Gemini": "gemini"}
-MODES = {"Review": "review", "Write": "write"}
+MODES = {"Review": "review", "Write": "write", "Write in folder": "direct"}
 SCHEDULES = {
     "When quota allows": "available",
     "Start once": "once",
@@ -160,7 +160,7 @@ class QueueWindow(tk.Toplevel):
             self._label(options, label).grid(row=0, column=column, sticky="w")
         self._choice(options, self.worker, ["Auto", *WORKERS], self._update_worker, 7).grid(
             row=1, column=0, padx=(0, gap), sticky="w")
-        self._choice(options, self.mode, MODES, self._update_mode, 7).grid(row=1, column=1, padx=(0, gap), sticky="w")
+        self._choice(options, self.mode, MODES, self._update_mode, 13).grid(row=1, column=1, padx=(0, gap), sticky="w")
         self.model_entry = self._entry(options, self.model, 11)
         self.model_entry.grid(row=1, column=2, padx=(0, gap), sticky="ew")
         self._choice(options, self.schedule, SCHEDULES, self._update_schedule, 19).grid(row=1, column=3, sticky="e")
@@ -335,10 +335,11 @@ class QueueWindow(tk.Toplevel):
             self.model.set("")
 
     def _update_mode(self, _value=None):
-        self.mode_hint.configure(
-            text="Changes run in an isolated Git worktree." if MODES[self.mode.get()] == "write"
-            else "Review uses the worker’s read-only or planning mode."
-        )
+        self.mode_hint.configure(text={
+            "review": "Review uses the worker’s read-only or planning mode.",
+            "write": "Changes run in an isolated Git worktree.",
+            "direct": "Changes go straight into the project folder, without a worktree.",
+        }[MODES[self.mode.get()]])
 
     def _add_task(self):
         schedule = SCHEDULES[self.schedule.get()]
@@ -407,7 +408,7 @@ class QueueWindow(tk.Toplevel):
         self.worker.set(task["worker"].capitalize())
         self._update_worker(self.worker.get())
         self.model.set(task["model"])
-        self.mode.set(task["mode"].capitalize())
+        self.mode.set(next(label for label, value in MODES.items() if value == task["mode"]))
         self._update_mode()
         self.prompt.delete("1.0", "end")
         self.prompt.insert("1.0", task["prompt"])
@@ -498,8 +499,9 @@ class QueueWindow(tk.Toplevel):
             if waiting_reason:
                 timing += f'\n{waiting_reason}'
             model = f' · {task["model"]}' if task.get("model") else ""
+            mode = next(label for label, value in MODES.items() if value == task["mode"])
             result = (
-                f'{task["worker"].capitalize()} · {task["mode"].capitalize()}{model}\n'
+                f'{task["worker"].capitalize()} · {mode}{model}\n'
                 f'{schedule}{timing}\n{task["cwd"]}\n\n{task["prompt"]}'
             )
             if task.get("result"):

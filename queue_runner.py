@@ -124,10 +124,11 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
     result = ""
     try:
         worker, mode = task["worker"], task["mode"]
-        if worker not in delegate.WORKERS or mode not in ("review", "write"):
+        if worker not in delegate.WORKERS or mode not in ("review", "write", "direct"):
             return "failed", "Invalid worker or task mode."
         if cancelled():
             return "cancelled", "Cancelled before launch."
+        worker_mode = "review" if mode == "review" else "write"
         cwd = Path(task["cwd"]).resolve(strict=True)
         if not cwd.is_dir():
             return "failed", f"Working directory is not a folder. {cwd}"
@@ -158,12 +159,13 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
             _copy_referenced_plans(source, cwd, task["prompt"])
 
         brief = run_dir / "brief.md"
-        rule = (
-            "Review only. Do not modify the working folder."
-            if mode == "review"
-            else "Make changes only in the assigned worktree. Leave changes for review. "
-                 "Do not commit, push, merge, or modify another checkout."
-        )
+        rule = {
+            "review": "Review only. Do not modify the working folder.",
+            "write": "Make changes only in the assigned worktree. Leave changes for review. "
+                     "Do not commit, push, merge, or modify another checkout.",
+            "direct": "Make changes directly in this folder. Leave changes for review. "
+                      "Do not commit, push, or merge.",
+        }[mode]
         brief.write_text(
             f"Run this queued task from {cwd}. {rule}\n"
             f"Keep any task notes in {run_dir} and report the outcome and checks.\n\n"
@@ -173,13 +175,13 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
         final = run_dir / "final.txt"
         if worker == "codex":
             cmd = delegate.build_codex_cmd(
-                binary, str(cwd), final, mode=mode, model=model, effort=effort, plans_root=run_dir,
+                binary, str(cwd), final, mode=worker_mode, model=model, effort=effort, plans_root=run_dir,
             )
         elif worker == "claude":
-            cmd = delegate.build_claude_cmd(binary, cwd, run_dir, mode, model, effort)
+            cmd = delegate.build_claude_cmd(binary, cwd, run_dir, worker_mode, model, effort)
         else:
             cmd = delegate.build_agy_cmd(
-                binary, brief, mode=mode, model=model, effort=effort, plans_root=run_dir,
+                binary, brief, mode=worker_mode, model=model, effort=effort, plans_root=run_dir,
             )
 
         if cancelled():

@@ -83,6 +83,21 @@ class QueueRunnerTests(unittest.TestCase):
         self.assertIn(str(self.run_dir / "worktree"), result)
         self.assertEqual(tracked.read_text(encoding="utf-8"), "uncommitted")
 
+    def test_direct_edits_folder_without_git_or_worktree(self):
+        self.task["mode"] = "direct"
+        (self.source / "file.txt").write_text("before", encoding="utf-8")
+
+        def command(binary, cwd, final, **kwargs):
+            self.assertEqual(kwargs["mode"], "write")
+            return [binary, "-c", "from pathlib import Path; Path('file.txt').write_text('after')", str(final)]
+
+        with patch("queue_runner.delegate.build_codex_cmd", side_effect=command):
+            status, result = queue_runner.run_task(self.task, self.run_dir, lambda: False)
+        self.assertEqual(status, "done", result)
+        self.assertEqual((self.source / "file.txt").read_text(encoding="utf-8"), "after")
+        self.assertFalse((self.run_dir / "worktree").exists())
+        self.assertIn("directly in this folder", (self.run_dir / "brief.md").read_text(encoding="utf-8"))
+
     def test_write_requires_git(self):
         self.task["mode"] = "write"
         status, result = self.launch("")

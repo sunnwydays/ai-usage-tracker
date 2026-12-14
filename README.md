@@ -102,7 +102,7 @@ Keep the PC awake and the tracker running. Minimizing to the tray works. The tra
 
 Both 5-hour and weekly remaining percentages must exceed the reserves (20% each by default). These checks govern starts. A running task can consume more than the reserve. Codex requires a recorded quota snapshot. Claude and Gemini use the overlay's estimates. Choose **Daily** to target a specific clock time.
 
-**Review** asks the worker to inspect the selected folder in its read-only or planning mode. **Write** starts a new detached Git worktree at the repository's committed HEAD at launch. If the prompt names a local file such as `plans/110_story_by_default.md` or `plans\110_story_by_default.md`, the runner copies that file when absent from the checkout. Other uncommitted edits and previous tasks' worktrees are excluded. Review the worktree shown in **Run history** before integrating changes. Use only trusted projects and prompts. Workers use your local CLI sign-ins and permissions.
+**Review** asks the worker to inspect the selected folder in its read-only or planning mode. **Write** starts a new detached Git worktree at the repository's committed HEAD at launch. If the prompt names a local file such as `plans/110_story_by_default.md` or `plans\110_story_by_default.md`, the runner copies that file when absent from the checkout. Other uncommitted edits and previous tasks' worktrees are excluded. Review the worktree shown in **Run history** before integrating changes. **Write in folder** (`"mode":"direct"`) skips the worktree and edits the project folder itself, uncommitted changes included; it doesn't need Git. Use only trusted projects and prompts. Workers use your local CLI sign-ins and permissions.
 
 **Pause queue** blocks new launches. **Cancel task** stops the selected task, including future repeats. Quitting stops the current run. Interrupted work requires review and manual resubmission. Runs time out after 10 minutes. The optional Windows sync job does not launch workers or wake the computer.
 
@@ -116,7 +116,7 @@ Create `%USERPROFILE%\.ai-usage-tracker\inbox` and move a completed UTF-8 `.md` 
 Review the latest changes and list missing tests in priority order.
 ```
 
-Use `"worker":"auto"` or choose `codex`, `claude`, or `gemini`. The defaults are `review` and `reset`. Other schedules are `available`, `every_reset`, `daily` with `"daily_time":"02:30"`, and `after` with `"after_id":1`. Optional `model` requires a specific worker.
+Use `"worker":"auto"` or choose `codex`, `claude`, or `gemini`. Modes are `review`, `write`, and `direct`. The defaults are `review` and `reset`. Other schedules are `available`, `every_reset`, `daily` with `"daily_time":"02:30"`, and `after` with `"after_id":1`. Optional `model` requires a specific worker.
 
 Files in this inbox can launch tasks automatically. Keep it private. Originals move to `imported` with an adjacent `.error.txt` for invalid files. Prompts, results, logs, and worktrees remain locally in `%USERPROFILE%\.ai-usage-tracker` under `queue.db` and `runs`.
 

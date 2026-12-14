@@ -170,7 +170,7 @@ class TaskQueue:
         chat: dict | None = None, start_at: str = "",
         pools: dict, now: int,
     ) -> int:
-        if worker not in (*PROVIDERS, "auto") or mode not in ("review", "write"):
+        if worker not in (*PROVIDERS, "auto") or mode not in ("review", "write", "direct"):
             raise ValueError("Invalid worker or task mode")
         if not isinstance(schedule, str) or schedule not in SCHEDULES:
             raise ValueError("Invalid schedule")
