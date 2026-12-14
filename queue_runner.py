@@ -15,7 +15,7 @@ from collections.abc import Callable
 import delegate
 
 
-WORKER_TIMEOUT = 600
+WORKER_TIMEOUT = 3 * 60 * 60
 POLL_INTERVAL = 0.2
 PREVIEW_BYTES = 4000
 WINDOW_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
