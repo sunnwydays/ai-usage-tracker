@@ -383,6 +383,22 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     self.assertEqual(app.root.cget("bg"), overlay_mod.ACCENT_CODEX)
                     self.assertTrue((status_dir / "_overlay.json").exists())
 
+                    # A different project can be working while completion alerts are visible.
+                    working_path = status_dir / "working-tab.json"
+                    working_path.write_text(
+                        json.dumps(
+                            {
+                                "session_id": "working-tab",
+                                "project": "working-proj",
+                                "status": "working",
+                                "updated_at_ms": int(time.time() * 1000),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    app._poll_claude_status(initial=False)
+                    self.assertEqual(app.claude_status_pill.cget("text"), "● Working")
+
                     # New Stop on second tab triggers chime once
                     _run_hook(
                         {
@@ -394,7 +410,9 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     )
                     app._poll_claude_status(initial=False)
                     self.assertEqual(played_sounds, ["done"])
-                    self.assertEqual(app.claude_status_pill.cget("text"), "✓ 2 DONE")
+                    self.assertEqual(app.claude_status_pill.cget("text"), "● Working")
+                    self.assertEqual(len(app._cards["claude_code"]["alerts_frame"].winfo_children()), 2)
+                    self.assertEqual(app.root.cget("bg"), overlay_mod.ACCENT_CODEX)
                     self.assertIn("[✓ 2 Done]", app.tray.last_tip)
 
                     # Polling again without new events does NOT replay sound
@@ -409,6 +427,10 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     # Expand hides collapsed_alert_bar
                     app._set_collapsed(False)
                     self.assertEqual(app.collapsed_alert_bar.winfo_manager(), "")
+
+                    working_path.unlink()
+                    app._poll_claude_status(initial=False)
+                    self.assertEqual(app.claude_status_pill.cget("text"), "✓ 2 DONE")
 
                     # Dismissing one tab leaves the other tab active
                     tab2_ts = app._claude_summary["alerts"][0]["updated_at_ms"]

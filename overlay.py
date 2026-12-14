@@ -1298,14 +1298,15 @@ class UsageOverlayApp:
                 card["stripe"].configure(bg=card["accent"])
 
             pill_text = summary["card_pill_text"]
-            if state == "needs_input":
+            pill_state = summary["card_pill_state"]
+            if pill_state == "needs_input":
                 pill.configure(text=pill_text, fg=ACCENT_WARN, bg=BG_INPUT_PILL, cursor="hand2")
                 pill.pack(side="right")
-            elif state == "done":
+            elif pill_state == "done":
                 pill.configure(text=pill_text, fg=ACCENT_CODEX, bg=BG_DONE_PILL, cursor="hand2")
                 pill.pack(side="right")
-            elif state == "working":
-                pill.configure(text=pill_text, fg=card["accent"], bg=BG_PILL, cursor="")
+            elif pill_state == "working":
+                pill.configure(text=pill_text, fg=card["accent"], bg=BG_PILL, cursor="hand2" if alerts else "")
                 pill.pack(side="right")
             else:
                 pill.pack_forget()

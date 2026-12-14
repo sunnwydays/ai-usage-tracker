@@ -678,15 +678,21 @@ def summarize_claude_alerts(
 
     if needs_input:
         state = "needs_input"
-        card_pill_text = "! INPUT" if len(needs_input) == 1 else f"! {len(needs_input)} INPUT"
     elif done:
         state = "done"
-        card_pill_text = "✓ DONE" if len(done) == 1 else f"✓ {len(done)} DONE"
     elif working:
         state = "working"
-        card_pill_text = "● Working" if len(working) == 1 else f"● {len(working)} working"
     else:
         state = "idle"
+
+    card_pill_state = "working" if working and not needs_input else state
+    if card_pill_state == "needs_input":
+        card_pill_text = "! INPUT" if len(needs_input) == 1 else f"! {len(needs_input)} INPUT"
+    elif card_pill_state == "working":
+        card_pill_text = "● Working" if len(working) == 1 else f"● {len(working)} working"
+    elif card_pill_state == "done":
+        card_pill_text = "✓ DONE" if len(done) == 1 else f"✓ {len(done)} DONE"
+    else:
         card_pill_text = ""
 
     if needs_input and done:
@@ -716,6 +722,7 @@ def summarize_claude_alerts(
         "done": done,
         "needs_input": needs_input,
         "working": working,
+        "card_pill_state": card_pill_state,
         "card_pill_text": card_pill_text,
         "collapsed_text": collapsed_text,
         "tooltip_prefix": tooltip_prefix,
