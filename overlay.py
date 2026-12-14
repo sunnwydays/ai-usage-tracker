@@ -48,6 +48,7 @@ from config import (
 from db import UsageDB
 from parsers import sync_all
 from tray import Win32TrayIcon, ensure_tray_icon_file
+import ui_theme as ui
 
 # Theme palette
 BG_OUTER = "#262C38"
@@ -392,13 +393,13 @@ class UsageOverlayApp:
         self.claude_alerts_frame = self._cards["claude_code"]["alerts_frame"]
 
         # Collapsible Usage Advisor card (toggled by ✦)
-        self.advisor_frame = tk.Frame(self.body_frame, bg=BG_CARD)
+        self.advisor_frame = ui.panel(self.body_frame)
         self._build_advisor_panel()
         if self._advisor_open:
             self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
 
         # Collapsible settings & calibration drawer (hidden initially)
-        self.settings_frame = tk.Frame(self.body_frame, bg=BG_CARD)
+        self.settings_frame = ui.panel(self.body_frame)
         self._build_settings_panel()
 
     def _make_icon_btn(self, parent: tk.Widget, text: str, cmd: Any) -> tk.Label:
@@ -442,8 +443,8 @@ class UsageOverlayApp:
         )
 
     def _build_advisor_panel(self) -> None:
-        stripe = tk.Frame(self.advisor_frame, bg=ACCENT_ADVISOR, width=3)
-        stripe.pack(side="left", fill="y")
+        stripe = ui.stripe(self.advisor_frame, ACCENT_ADVISOR)
+        stripe.pack(side="left", fill="y", padx=(8, 0), pady=8)
 
         body = tk.Frame(self.advisor_frame, bg=BG_CARD)
         body.pack(side="left", fill="both", expand=True, padx=10, pady=7)
@@ -506,13 +507,13 @@ class UsageOverlayApp:
         return bar, val_lbl
 
     def _build_daily_tank_card(self, parent: tk.Widget) -> None:
-        self.tank_border = tk.Frame(parent, bg=BORDER_TANK_DEFAULT, bd=0, highlightthickness=0)
+        self.tank_border = ui.panel(parent, BG_TANK, border=BORDER_TANK_DEFAULT)
         self.tank_border.pack(fill="x", padx=12, pady=(0, 6))
 
-        inner = tk.Frame(self.tank_border, bg=BG_TANK)
+        inner = ui.plain_frame(self.tank_border)
         inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        row = tk.Frame(inner, bg=BG_TANK)
+        row = ui.plain_frame(inner)
         row.pack(fill="x", padx=10, pady=5)
 
         self.tank_week_lbl = tk.Label(
@@ -544,11 +545,11 @@ class UsageOverlayApp:
         tk.Frame(parent, bg="#1F2636", height=1).pack(fill="x", padx=16, pady=(0, 7))
 
     def _build_percent_card(self, parent: tk.Widget, title: str, accent: str) -> dict[str, Any]:
-        outer = tk.Frame(parent, bg=BG_CARD)
+        outer = ui.panel(parent)
         outer.pack(fill="x", pady=(0, 7))
 
-        stripe = tk.Frame(outer, bg=accent, width=3)
-        stripe.pack(side="left", fill="y")
+        stripe = ui.stripe(outer, accent)
+        stripe.pack(side="left", fill="y", padx=(8, 0), pady=8)
 
         body = tk.Frame(outer, bg=BG_CARD)
         body.pack(side="left", fill="both", expand=True, padx=10, pady=8)
@@ -574,147 +575,59 @@ class UsageOverlayApp:
         }
 
     def _build_settings_panel(self) -> None:
-        pad = tk.Frame(self.settings_frame, bg=BG_CARD)
+        pad = ui.plain_frame(self.settings_frame)
         pad.pack(fill="x", padx=10, pady=8)
 
-        usage_row = tk.Frame(pad, bg=BG_CARD)
+        def small_btn(parent, text, command, *, active=False):
+            return ui.button(parent, text, command, height=22, size=11, width=0,
+                             fg_color=BG_PILL_ACTIVE if active else BG_PILL)
+
+        usage_row = ui.plain_frame(pad)
         usage_row.pack(fill="x")
         self.advisor_var = tk.BooleanVar(value=self._advisor_open)
-        advisor_cb = tk.Checkbutton(
-            usage_row,
-            text="Show Use First advisor",
-            variable=self.advisor_var,
-            command=self.toggle_advisor,
-            font=(FONT_FAMILY, 8),
-            fg=FG_TEXT,
-            bg=BG_CARD,
-            selectcolor=BG_BAR_TRACK,
-            activebackground=BG_CARD,
-            activeforeground=FG_TEXT,
-            bd=0,
-            highlightthickness=0,
-        )
-        advisor_cb.pack(side="left")
-
-        refresh_btn = tk.Label(
-            usage_row,
-            text="↻ Refresh",
-            font=(FONT_FAMILY, 8),
-            fg=FG_MUTED,
-            bg=BG_PILL,
-            padx=8,
-            pady=2,
-            cursor="hand2",
-        )
-        refresh_btn.pack(side="right")
-        refresh_btn.bind("<Button-1>", lambda _e: self.trigger_sync())
+        ui.checkbox(usage_row, "Show Use First advisor", self.advisor_var, self.toggle_advisor).pack(side="left")
+        small_btn(usage_row, "↻ Refresh", self.trigger_sync).pack(side="right")
 
         # Opacity row
-        op_row = tk.Frame(pad, bg=BG_CARD)
-        op_row.pack(fill="x", pady=(4, 2))
-        tk.Label(op_row, text="Opacity", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_CARD, anchor="w").pack(side="left")
+        op_row = ui.plain_frame(pad)
+        op_row.pack(fill="x", pady=(6, 2))
+        ui.label(op_row, "Opacity", color=FG_MUTED, size=11).pack(side="left")
         self.opacity_var = tk.IntVar(value=int(round(float(self.cfg.get("opacity", 0.95)) * 100)))
-        op_scale = tk.Scale(
-            op_row,
-            from_=75,
-            to=100,
-            orient="horizontal",
-            variable=self.opacity_var,
-            showvalue=True,
-            bg=BG_CARD,
-            fg=FG_TEXT,
-            troughcolor=BG_BAR_TRACK,
-            highlightthickness=0,
-            bd=0,
-            sliderlength=12,
-            length=150,
-            command=self._on_opacity_change,
-        )
-        op_scale.pack(side="right")
+        self.opacity_value_lbl = ui.label(op_row, f"{self.opacity_var.get()}%", color=FG_TEXT, size=11)
+        self.opacity_value_lbl.pack(side="right", padx=(6, 0))
+        ui.slider(op_row, self.opacity_var, 75, 100, self._on_opacity_change).pack(side="right")
 
         # Completion sound row
-        snd_row = tk.Frame(pad, bg=BG_CARD)
-        snd_row.pack(fill="x", pady=(4, 0))
+        snd_row = ui.plain_frame(pad)
+        snd_row.pack(fill="x", pady=(6, 0))
         self.sound_var = tk.BooleanVar(value=bool(self.cfg.get("notify_sound", True)))
-        snd_cb = tk.Checkbutton(
-            snd_row,
-            text="Completion sound",
-            variable=self.sound_var,
-            command=self._on_sound_checkbox,
-            font=(FONT_FAMILY, 8),
-            fg=FG_TEXT,
-            bg=BG_CARD,
-            selectcolor=BG_BAR_TRACK,
-            activebackground=BG_CARD,
-            activeforeground=FG_TEXT,
-            bd=0,
-            highlightthickness=0,
-        )
-        snd_cb.pack(side="left")
-
-        test_snd_btn = tk.Label(snd_row, text="Test", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
-        test_snd_btn.pack(side="right")
-        test_snd_btn.bind("<Button-1>", lambda _e: play_notification_sound("done"))
+        ui.checkbox(snd_row, "Completion sound", self.sound_var, self._on_sound_checkbox).pack(side="left")
+        small_btn(snd_row, "Test", lambda: play_notification_sound("done")).pack(side="right")
 
         # Auto-dismiss on window focus row
-        focus_row = tk.Frame(pad, bg=BG_CARD)
-        focus_row.pack(fill="x", pady=(4, 0))
+        focus_row = ui.plain_frame(pad)
+        focus_row.pack(fill="x", pady=(6, 0))
         self.auto_dismiss_focus_var = tk.BooleanVar(value=bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
-        focus_cb = tk.Checkbutton(
-            focus_row,
-            text="Auto-dismiss on window focus",
-            variable=self.auto_dismiss_focus_var,
-            command=self._on_auto_dismiss_focus_checkbox,
-            font=(FONT_FAMILY, 8),
-            fg=FG_TEXT,
-            bg=BG_CARD,
-            selectcolor=BG_BAR_TRACK,
-            activebackground=BG_CARD,
-            activeforeground=FG_TEXT,
-            bd=0,
-            highlightthickness=0,
-        )
-        focus_cb.pack(side="left")
+        ui.checkbox(focus_row, "Auto-dismiss on window focus", self.auto_dismiss_focus_var,
+                    self._on_auto_dismiss_focus_checkbox).pack(side="left")
 
         # Startup & Snap row
-        act_row = tk.Frame(pad, bg=BG_CARD)
-        act_row.pack(fill="x", pady=(4, 0))
+        act_row = ui.plain_frame(pad)
+        act_row.pack(fill="x", pady=(6, 0))
         self.startup_var = tk.BooleanVar(value=is_startup_enabled())
-        cb = tk.Checkbutton(
-            act_row,
-            text="Start with Windows",
-            variable=self.startup_var,
-            command=self._on_startup_checkbox,
-            font=(FONT_FAMILY, 8),
-            fg=FG_TEXT,
-            bg=BG_CARD,
-            selectcolor=BG_BAR_TRACK,
-            activebackground=BG_CARD,
-            activeforeground=FG_TEXT,
-            bd=0,
-            highlightthickness=0,
-        )
-        cb.pack(side="left")
+        ui.checkbox(act_row, "Start with Windows", self.startup_var, self._on_startup_checkbox).pack(side="left")
+        small_btn(act_row, "Snap Corner", self._snap_to_corner).pack(side="right")
 
-        snap_btn = tk.Label(act_row, text="Snap Corner", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
-        snap_btn.pack(side="right")
-        snap_btn.bind("<Button-1>", lambda _e: self._snap_to_corner())
+        ui.label(pad, "Calibrate", color=FG_TEXT, size=11, bold=True).pack(fill="x", pady=(12, 0))
+        ui.label(pad, "Claude = % used · AG = % left", color=FG_DIM, size=10).pack(fill="x", pady=(0, 4))
 
-        tk.Label(pad, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_CARD, anchor="w").pack(fill="x", pady=(10, 0))
-        tk.Label(
-            pad,
-            text="Claude = % used · AG = % left",
-            font=(FONT_FAMILY, 7),
-            fg=FG_DIM,
-            bg=BG_CARD,
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
-
-        hdr = tk.Frame(pad, bg=BG_CARD)
+        hdr = ui.plain_frame(pad)
         hdr.pack(fill="x")
-        tk.Label(hdr, text="Pool", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
-        tk.Label(hdr, text="5h %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
-        tk.Label(hdr, text="7d %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
+        ui.label(hdr, "Pool", color=FG_DIM, size=10).pack(side="left", fill="x", expand=True)
+        for text in ("5h %", "7d %"):
+            lbl = ui.label(hdr, text, color=FG_DIM, size=10)
+            lbl.configure(width=56, anchor="center")
+            lbl.pack(side="left", padx=2)
 
         self._cal_vars: dict[str, dict[str, tk.StringVar]] = {}
         for key, label in (
@@ -722,42 +635,27 @@ class UsageOverlayApp:
             ("antigravity_gemini", "AG-Gem (% left)"),
             ("antigravity_partner", "AG-Part (% left)"),
         ):
-            row = tk.Frame(pad, bg=BG_CARD)
+            row = ui.plain_frame(pad)
             row.pack(fill="x", pady=2)
-            tk.Label(row, text=label, font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
+            ui.label(row, label, color=FG_MUTED, size=11).pack(side="left", fill="x", expand=True)
             v5 = tk.StringVar()
             v7 = tk.StringVar()
             self._cal_vars[key] = {"5h": v5, "7d": v7}
             for var in (v5, v7):
-                ent = tk.Entry(
-                    row,
-                    textvariable=var,
-                    width=6,
-                    font=(FONT_FAMILY, 8),
-                    bg=BG_BAR_TRACK,
-                    fg=FG_TEXT,
-                    insertbackground=FG_TEXT,
-                    justify="center",
-                    bd=0,
-                )
-                ent.pack(side="left", padx=2, ipady=2)
+                ui.entry(row, var, 56, height=24, size=11, justify="center").pack(side="left", padx=2)
 
-        cal_btn_row = tk.Frame(pad, bg=BG_CARD)
-        cal_btn_row.pack(fill="x", pady=(5, 4))
+        cal_btn_row = ui.plain_frame(pad)
+        cal_btn_row.pack(fill="x", pady=(6, 4))
 
-        self.cal_hint_lbl = tk.Label(cal_btn_row, text="", font=(FONT_FAMILY, 7), fg=ACCENT_WARN, bg=BG_CARD, anchor="w")
+        self.cal_hint_lbl = ui.label(cal_btn_row, "", color=ACCENT_WARN, size=10)
         self.cal_hint_lbl.pack(side="left", fill="x", expand=True)
 
-        reset_btn = tk.Label(cal_btn_row, text="Reset", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
-        reset_btn.pack(side="right", padx=(4, 0))
-        reset_btn.bind("<Button-1>", lambda _e: self._reset_calibration())
-
-        cal_btn = tk.Label(cal_btn_row, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_PILL_ACTIVE, padx=8, pady=2, cursor="hand2")
-        cal_btn.pack(side="right")
-        cal_btn.bind("<Button-1>", lambda _e: self._apply_calibration())
+        small_btn(cal_btn_row, "Reset", self._reset_calibration).pack(side="right", padx=(4, 0))
+        small_btn(cal_btn_row, "Calibrate", self._apply_calibration, active=True).pack(side="right")
 
     def _on_opacity_change(self, val: str) -> None:
         alpha = max(0.75, min(1.0, int(float(val)) / 100.0))
+        self.opacity_value_lbl.configure(text=f"{int(float(val))}%")
         self.cfg["opacity"] = round(alpha, 2)
         self.root.attributes("-alpha", alpha)
         save_config(self.cfg)
@@ -886,16 +784,16 @@ class UsageOverlayApp:
                 try:
                     val = float(raw)
                 except ValueError:
-                    self.cal_hint_lbl.configure(text="Enter valid % numbers", fg=ACCENT_WARN)
+                    self.cal_hint_lbl.configure(text="Enter valid % numbers", text_color=ACCENT_WARN)
                     return
                 if is_used_input:
                     if val < 1.0 or val > 100.0:
-                        self.cal_hint_lbl.configure(text="Claude % used must be 1–100", fg=ACCENT_WARN)
+                        self.cal_hint_lbl.configure(text="Claude % used must be 1–100", text_color=ACCENT_WARN)
                         return
                     used_pct = val
                 else:
                     if val < 0.0 or val > 99.0:
-                        self.cal_hint_lbl.configure(text="AG % left must be 0–99", fg=ACCENT_WARN)
+                        self.cal_hint_lbl.configure(text="AG % left must be 0–99", text_color=ACCENT_WARN)
                         return
                     used_pct = 100.0 - val
                 cur_w = float(st[field])
@@ -910,13 +808,13 @@ class UsageOverlayApp:
             save_config(self.cfg)
             self.cal_hint_lbl.configure(
                 text="Calibrated!" if not need_activity else "Updated (empty window skipped)",
-                fg=ACCENT_CODEX,
+                text_color=ACCENT_CODEX,
             )
             self.refresh_view()
         elif need_activity:
-            self.cal_hint_lbl.configure(text="Need recent activity in that window", fg=ACCENT_WARN)
+            self.cal_hint_lbl.configure(text="Need recent activity in that window", text_color=ACCENT_WARN)
         else:
-            self.cal_hint_lbl.configure(text="Type a % value first", fg=FG_MUTED)
+            self.cal_hint_lbl.configure(text="Type a % value first", text_color=FG_MUTED)
 
     def _reset_calibration(self) -> None:
         self.cfg["limits"] = copy.deepcopy(DEFAULT_LIMITS)
@@ -929,7 +827,7 @@ class UsageOverlayApp:
             win_map["5h"].set("")
             win_map["7d"].set("")
         save_config(self.cfg)
-        self.cal_hint_lbl.configure(text="Reset to default estimates", fg=FG_MUTED)
+        self.cal_hint_lbl.configure(text="Reset to default estimates", text_color=FG_MUTED)
         self.refresh_view()
 
     def _redraw_canvas(self, canvas: tk.Canvas) -> None:
@@ -1093,7 +991,7 @@ class UsageOverlayApp:
             tank["status"],
             (ACCENT_CODEX, "#233544"),
         )
-        self.tank_border.configure(bg=border_color)
+        self.tank_border.configure(border_color=border_color)
         self.tank_val_lbl.configure(text=tank["pct_text"], fg=val_color)
         self.tank_week_lbl.configure(text=f"Wk {tank['used_pct']:.0f}% · {tank['pace_pct']:.0f}% pace")
 
@@ -1327,11 +1225,11 @@ class UsageOverlayApp:
             alerts_frame = card["alerts_frame"]
 
             if state == "needs_input":
-                card["stripe"].configure(bg=ACCENT_WARN)
+                card["stripe"].configure(fg_color=ACCENT_WARN)
             elif state == "done":
-                card["stripe"].configure(bg=ACCENT_CODEX)
+                card["stripe"].configure(fg_color=ACCENT_CODEX)
             else:
-                card["stripe"].configure(bg=card["accent"])
+                card["stripe"].configure(fg_color=card["accent"])
 
             pill_text = summary["card_pill_text"]
             pill_state = summary["card_pill_state"]

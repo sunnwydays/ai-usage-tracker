@@ -32,15 +32,15 @@ def _focus_ring(widget) -> None:
 
 def card(parent, *, padx: int = 12, pady: int = 9) -> ctk.CTkFrame:
     """A rounded card. Returns the inner frame to place content in; grid the `.card` attribute."""
-    outer = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=RADIUS)
-    inner = ctk.CTkFrame(outer, fg_color="transparent")
+    outer = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=RADIUS, width=1, height=1)
+    inner = ctk.CTkFrame(outer, fg_color="transparent", width=1, height=1)
     inner.pack(fill="both", expand=True, padx=padx, pady=pady)
     inner.card = outer
     return inner
 
 
 def plain_frame(parent) -> ctk.CTkFrame:
-    return ctk.CTkFrame(parent, fg_color="transparent")
+    return ctk.CTkFrame(parent, fg_color="transparent", width=1, height=1)
 
 
 def label(parent, text: str, *, color: str = MUTED, size: int = 12, bold: bool = False) -> ctk.CTkLabel:
@@ -48,19 +48,22 @@ def label(parent, text: str, *, color: str = MUTED, size: int = 12, bold: bool =
                         fg_color="transparent", anchor="w")
 
 
-def button(parent, text: str, command, *, primary: bool = False, width: int = 0) -> ctk.CTkButton:
+def button(parent, text: str, command, *, primary: bool = False, width: int = 0,
+           height: int = 28, size: int = 12, fg_color: str | None = None) -> ctk.CTkButton:
     return ctk.CTkButton(
-        parent, text=text, command=command, width=width or 28, height=28,
-        corner_radius=FIELD_RADIUS, border_width=0, font=font(12, primary),
-        fg_color=GREEN if primary else FIELD, hover_color=GREEN_HOVER if primary else ACTIVE,
+        parent, text=text, command=command, width=width or 28, height=height,
+        corner_radius=FIELD_RADIUS, border_width=0, font=font(size, primary),
+        fg_color=fg_color or (GREEN if primary else FIELD), hover_color=GREEN_HOVER if primary else ACTIVE,
         text_color=BG if primary else TEXT, text_color_disabled=MUTED, cursor="hand2",
     )
 
 
-def entry(parent, variable, width: int = 120) -> ctk.CTkEntry:
+def entry(parent, variable, width: int = 120, *, height: int = 28, size: int = 13,
+          justify: str = "left") -> ctk.CTkEntry:
     widget = ctk.CTkEntry(
-        parent, textvariable=variable, width=width, height=28, corner_radius=FIELD_RADIUS,
-        fg_color=FIELD, border_color=FIELD, border_width=1, text_color=TEXT, font=font(13),
+        parent, textvariable=variable, width=width, height=height, corner_radius=FIELD_RADIUS,
+        fg_color=FIELD, border_color=FIELD, border_width=1, text_color=TEXT, font=font(size),
+        justify=justify,
     )
     _focus_ring(widget)
     return widget
@@ -84,3 +87,30 @@ def textbox(parent, height: int) -> ctk.CTkTextbox:
     )
     _focus_ring(widget)
     return widget
+
+
+def checkbox(parent, text: str, variable, command, *, size: int = 12) -> ctk.CTkCheckBox:
+    return ctk.CTkCheckBox(
+        parent, text=text, variable=variable, command=command, font=font(size), text_color=TEXT,
+        fg_color=GREEN, hover_color=GREEN_HOVER, border_color=ACTIVE, checkmark_color=BG,
+        checkbox_width=16, checkbox_height=16, corner_radius=5, border_width=2,
+    )
+
+
+def slider(parent, variable, low: int, high: int, command, width: int = 130) -> ctk.CTkSlider:
+    return ctk.CTkSlider(
+        parent, from_=low, to=high, number_of_steps=high - low, variable=variable,
+        command=command, width=width, height=14, fg_color=ACTIVE, progress_color=GREEN,
+        button_color=TEXT, button_hover_color=GREEN_HOVER,
+    )
+
+
+def panel(parent, fg_color: str = CARD, *, radius: int = 10, border: str | None = None) -> ctk.CTkFrame:
+    """A rounded container for the compact overlay (optionally with a 1px border)."""
+    return ctk.CTkFrame(parent, fg_color=fg_color, corner_radius=radius, width=1, height=1,
+                        border_width=1 if border else 0, border_color=border or fg_color)
+
+
+def stripe(parent, color: str) -> ctk.CTkFrame:
+    """A thin rounded accent bar down the left side of a card."""
+    return ctk.CTkFrame(parent, fg_color=color, width=4, height=1, corner_radius=2)
