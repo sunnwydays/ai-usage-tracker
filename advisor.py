@@ -154,6 +154,7 @@ def compute_advice(
         )
 
     return {
+        "top_worker": scored[0][1] if scored else "",
         "spend_first": spend_first,
         "watch_out": watch_out,
         "split_line": split_line,

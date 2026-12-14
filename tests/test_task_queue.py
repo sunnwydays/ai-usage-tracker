@@ -29,6 +29,41 @@ class TestTaskQueue(unittest.TestCase):
                       mode="review", schedule="available", pools=pools(), now=NOW)
         return self.queue.add(**(fields | kwargs))
 
+    def test_auto_waits_for_installed_worker_above_both_reserves(self):
+        self.add(worker="auto")
+        usage = pools(100, 100)
+        usage["codex"]["installed"] = False
+        usage["claude"] = {"rem_5h": 20, "rem_7d": 100}
+        usage["gemini"] = {"rem_5h": 100, "rem_7d": 20}
+        self.assertIsNone(self.queue.claim(usage, NOW))
+        usage["gemini"]["rem_7d"] = 50
+        self.assertEqual(self.queue.claim(usage, NOW)["worker"], "gemini")
+
+    def test_auto_reselects_at_each_reset_and_records_worker(self):
+        usage = pools(60, 60, NOW + 600)
+        task_id = self.add(worker="auto", schedule="every_reset", pools=usage)
+        usage["claude"] = {"rem_5h": 60, "rem_7d": 60, "resets_5h_at": NOW + 60}
+        self.assertIsNone(self.queue.claim(usage, NOW + 30))
+        self.assertEqual(self.queue.tasks()[0]["due_at"], NOW + 60)
+        usage["claude"]["resets_5h_at"] = None
+        self.assertEqual(self.queue.claim(usage, NOW + 60)["worker"], "codex")
+        self.queue.finish(task_id, "done", "Complete", NOW + 61)
+        self.assertIn("Codex", self.queue.history()[0]["result"])
+        self.assertEqual(self.queue.tasks()[0]["worker"], "auto")
+        self.assertIsNone(self.queue.claim(usage, NOW + 62))
+        usage["codex"]["resets_5h_at"] = None
+        self.assertEqual(self.queue.claim(usage, NOW + 600)["worker"], "claude")
+
+    def test_auto_respects_weekly_pace_and_manual_selection(self):
+        usage = pools(80, 70)
+        usage["codex"]["resets_7d_at"] = NOW + 3600
+        usage["claude"] = {"rem_5h": 80, "rem_7d": 70, "resets_7d_at": NOW + 604800}
+        manual = self.add(worker="claude")
+        self.add(worker="auto")
+        self.assertEqual(self.queue.claim(usage, NOW)["worker"], "claude")
+        self.queue.finish(manual, "done", "Complete", NOW)
+        self.assertEqual(self.queue.claim(usage, NOW)["worker"], "codex")
+
     def test_persistent_pause_and_reserves_gate_both_windows(self):
         task_id = self.add()
         self.queue.set_reserves(25, 40)
@@ -48,6 +83,7 @@ class TestTaskQueue(unittest.TestCase):
     def test_invalid_metadata_is_rejected_before_insert(self):
         for fields in (
             {"model": []},
+            {"worker": "auto", "model": "sonnet"},
             {"daily_time": 930},
             {"schedule": "daily", "daily_time": "9:30"},
             {"schedule": "after", "after_id": True},

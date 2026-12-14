@@ -10,9 +10,28 @@ import sqlite3
 import time
 from typing import Any, Iterator
 
+from advisor import compute_advice
+
 
 RESET_SCHEDULES = {"reset", "every_reset"}
+PROVIDERS = ("codex", "claude", "gemini")
 SCHEDULES = RESET_SCHEDULES | {"available", "daily", "after"}
+
+
+def _candidates(worker: str, pools: dict) -> dict:
+    if worker != "auto":
+        return {worker: pools[worker]} if worker in pools else {}
+    return {k: v for k, v in pools.items() if k in PROVIDERS and v.get("installed", True)}
+
+
+def select_worker(worker: str, pools: dict, five: int, weekly: int, now: int) -> str | None:
+    eligible = {
+        k: pool for k, pool in _candidates(worker, pools).items()
+        if (pool.get("rem_5h") or 0) > five and (pool.get("rem_7d") or 0) > weekly
+    }
+    if len(eligible) < 2:
+        return next(iter(eligible), None)
+    return compute_advice(eligible, now, preferred="claude")["top_worker"]
 
 
 def _daily_due(daily_time: str, now: int, *, previous: int | None = None) -> int:
@@ -118,16 +137,16 @@ class TaskQueue:
             con.execute("UPDATE queue_settings SET five = ?, weekly = ?", (five, weekly))
 
     @staticmethod
-    def _reset_due(pool: dict, after: int) -> int | None:
-        reset = pool.get("resets_5h_at")
-        return int(reset) if reset is not None and reset > after else None
+    def _reset_due(worker: str, pools: dict, after: int) -> int | None:
+        resets = (p.get("resets_5h_at") for p in _candidates(worker, pools).values())
+        return min((int(t) for t in resets if t is not None and t > after), default=None)
 
     def add(
         self, *, cwd: str, prompt: str, worker: str, mode: str, schedule: str,
         model: str = "", after_id: int | None = None, daily_time: str = "",
         pools: dict, now: int,
     ) -> int:
-        if worker not in ("codex", "claude", "gemini") or mode not in ("review", "write"):
+        if worker not in (*PROVIDERS, "auto") or mode not in ("review", "write"):
             raise ValueError("Invalid worker or task mode")
         if not isinstance(schedule, str) or schedule not in SCHEDULES:
             raise ValueError("Invalid schedule")
@@ -137,10 +156,12 @@ class TaskQueue:
             raise ValueError("Working directory and prompt are required")
         if not isinstance(model, str) or not isinstance(daily_time, str):
             raise ValueError("Model and daily time must be text")
+        if worker == "auto" and model:
+            raise ValueError("Choose a specific worker to override its model")
 
         due_at = None
         if schedule in RESET_SCHEDULES:
-            due_at = self._reset_due(pools.get(worker, {}), now)
+            due_at = self._reset_due(worker, pools, now)
         elif schedule == "daily":
             if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", daily_time):
                 raise ValueError("Daily time must use HH:MM")
@@ -178,26 +199,24 @@ class TaskQueue:
             ).fetchall()
             claimed = None
             for task in rows:
-                pool = pools.get(task["worker"])
-                if pool is None:
-                    continue
                 due_at = task["due_at"]
-                if task["schedule"] in RESET_SCHEDULES and due_at is None:
-                    due_at = self._reset_due(pool, task["reset_after"])
+                if task["schedule"] in RESET_SCHEDULES and (due_at is None or task["worker"] == "auto"):
+                    observed = self._reset_due(task["worker"], pools, task["reset_after"])
+                    if observed is not None and (due_at is None or observed < due_at):
+                        due_at = observed
+                        con.execute("UPDATE tasks SET due_at = ? WHERE id = ?", (due_at, task["id"]))
                     if due_at is None:
                         continue
-                    con.execute("UPDATE tasks SET due_at = ? WHERE id = ?", (due_at, task["id"]))
                 if settings["paused"] or running or claimed:
                     continue
                 if due_at is not None and due_at > now:
                     continue
-                if not all(
-                    pool.get(key) is not None and pool[key] > settings[reserve]
-                    for key, reserve in (("rem_5h", "five"), ("rem_7d", "weekly"))
-                ):
+                worker = select_worker(task["worker"], pools, settings["five"], settings["weekly"], now)
+                if worker is None:
                     continue
-                con.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["id"],))
-                claimed = dict(task, status="running", due_at=due_at)
+                route = f"Auto selected {worker.capitalize()}." if task["worker"] == "auto" else ""
+                con.execute("UPDATE tasks SET status = 'running', result = ? WHERE id = ?", (route, task["id"]))
+                claimed = dict(task, status="running", due_at=due_at, worker=worker, result=route)
             return claimed
 
     @staticmethod
@@ -207,6 +226,8 @@ class TaskQueue:
         task_id = task["id"]
         if task["cancel_requested"]:
             status = "cancelled"
+        if task["worker"] == "auto" and task["status"] == "running":
+            result = task["result"] + "\n" + result
         con.execute(
             "INSERT INTO task_history (task_id, status, result, finished_at) VALUES (?, ?, ?, ?)",
             (task_id, status, result, now),

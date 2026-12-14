@@ -83,6 +83,21 @@ def _changes(worktree: Path, base: str) -> str:
     return "Worktree changes\n" + "\n".join(lines[:12]) + remainder
 
 
+def worker_binary(worker: str) -> str | None:
+    finder = {
+        "codex": delegate.find_codex_bin,
+        "claude": delegate.find_claude_bin,
+        "gemini": delegate.find_agy_bin,
+    }[worker]
+    binary = finder()
+    if not binary:
+        return None
+    path = Path(binary).resolve()
+    if not path.is_file() or (os.name == "nt" and path.suffix.lower() not in (".exe", ".com")):
+        return None
+    return str(path)
+
+
 def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[str, str]:
     """Return a terminal queue status and the worker response with artifact paths."""
     run_dir = run_dir.resolve()
@@ -93,12 +108,7 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
     result = ""
     try:
         worker, mode = task["worker"], task["mode"]
-        find_binary = {
-            "codex": delegate.find_codex_bin,
-            "claude": delegate.find_claude_bin,
-            "gemini": delegate.find_agy_bin,
-        }
-        if worker not in find_binary or mode not in ("review", "write"):
+        if worker not in delegate.WORKERS or mode not in ("review", "write"):
             return "failed", "Invalid worker or task mode."
         if cancelled():
             return "cancelled", "Cancelled before launch."
@@ -115,12 +125,9 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
             base = head.stdout.strip()
             if run_dir.is_relative_to(root):
                 return "failed", "The run directory must be outside the source checkout."
-        binary = find_binary[worker]()
+        binary = worker_binary(worker)
         if not binary:
-            return "failed", f"Worker executable not found for {worker}."
-        binary = str(Path(binary).resolve())
-        if os.name == "nt" and Path(binary).suffix.lower() not in (".exe", ".com"):
-            return "failed", f"A native executable is required for {worker}. {binary}"
+            return "failed", f"Native worker executable not found for {worker}."
         model, effort = delegate.resolve_worker_model_and_effort(worker, model=task.get("model"))
         run_dir.mkdir(parents=True, exist_ok=True)
         if root is not None:

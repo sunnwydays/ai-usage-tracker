@@ -8,7 +8,7 @@ import threading
 import time
 from uuid import uuid4
 
-from queue_runner import run_task
+from queue_runner import run_task, worker_binary
 from task_queue import TaskQueue
 
 
@@ -19,7 +19,7 @@ def worker_pools(advice: dict, codex_limits: dict | None) -> dict:
         "primary_used_pct", "secondary_used_pct", "primary_resets_at", "secondary_resets_at"
     )):
         pools["codex"] = advice["codex"]
-    return pools
+    return {name: dict(pool, installed=bool(worker_binary(name))) for name, pool in pools.items()}
 
 
 class QueueService:

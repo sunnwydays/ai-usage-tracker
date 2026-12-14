@@ -46,6 +46,7 @@ class QueueServiceTests(unittest.TestCase):
             patch.object(UsageOverlayApp, "_start_tray"),
             patch.object(UsageOverlayApp, "trigger_sync"),
             patch("overlay.save_config"),
+            patch("queue_service.worker_binary", side_effect=lambda name: name == "claude"),
             patch("queue_service.run_task", return_value=("done", "Review finished")) as run,
         ):
             app = UsageOverlayApp(
@@ -58,7 +59,9 @@ class QueueServiceTests(unittest.TestCase):
                 window = app._queue_window
                 window.withdraw()
                 window.cwd.set(str(self.root))
-                window.worker.set("Claude")
+                window.worker.set("Auto")
+                window._update_worker("Auto")
+                self.assertEqual(window.model_entry.cget("state"), "disabled")
                 window.prompt.insert("1.0", "Review the folder")
                 window._add_task()
                 app._can_dispatch = True
@@ -67,10 +70,25 @@ class QueueServiceTests(unittest.TestCase):
                 app._on_sync_done({"errors": []})
                 self.wait_for_worker()
                 window.refresh()
-                self.assertEqual(window.history[0]["result"], "Review finished")
+                self.assertIn("Review finished", window.history[0]["result"])
+                self.assertEqual(run.call_args.args[0]["worker"], "claude")
                 run.assert_called_once()
             finally:
                 app.quit_app()
+
+    def test_auto_markdown_routes_to_installed_worker(self):
+        inbox = self.root / "inbox"
+        inbox.mkdir()
+        header = json.dumps({"cwd": str(self.root), "worker": "auto", "schedule": "available"})
+        (inbox / "auto.md").write_text(header + "\nReview this", encoding="utf-8")
+        advice = {"claude_code": self.pools["claude"], "antigravity_gemini": self.pools["claude"]}
+        with patch("queue_service.worker_binary", side_effect=lambda name: name == "gemini"):
+            usage = worker_pools(advice, None)
+        with patch("queue_service.run_task", return_value=("done", "Reviewed")) as run:
+            self.service.dispatch(usage)
+            self.wait_for_worker()
+            self.assertEqual(run.call_args.args[0]["worker"], "gemini")
+            self.assertIn("Gemini", self.queue.history()[0]["result"])
 
     def test_markdown_drop_is_imported_once_and_invalid_file_is_preserved(self):
         inbox = self.root / "inbox"

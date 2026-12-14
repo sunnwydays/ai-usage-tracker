@@ -8,6 +8,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+from task_queue import select_worker
+
 
 BG = "#0F1117"
 CARD = "#161A22"
@@ -149,9 +151,11 @@ class QueueWindow(tk.Toplevel):
         options.columnconfigure(2, weight=1)
         for column, label in enumerate(("Worker", "Mode", "Model (optional)", "Schedule")):
             self._label(options, label).grid(row=0, column=column, sticky="w")
-        self._choice(options, self.worker, WORKERS, None, 7).grid(row=1, column=0, padx=(0, gap), sticky="w")
+        self._choice(options, self.worker, ["Auto", *WORKERS], self._update_worker, 7).grid(
+            row=1, column=0, padx=(0, gap), sticky="w")
         self._choice(options, self.mode, MODES, self._update_mode, 7).grid(row=1, column=1, padx=(0, gap), sticky="w")
-        self._entry(options, self.model, 11).grid(row=1, column=2, padx=(0, gap), sticky="ew")
+        self.model_entry = self._entry(options, self.model, 11)
+        self.model_entry.grid(row=1, column=2, padx=(0, gap), sticky="ew")
         self._choice(options, self.schedule, SCHEDULES, self._update_schedule, 19).grid(row=1, column=3, sticky="e")
         self.schedule_extra = tk.Frame(card, bg=CARD)
         self.schedule_extra.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, gap))
@@ -263,6 +267,11 @@ class QueueWindow(tk.Toplevel):
             return
         self.schedule_extra.grid()
 
+    def _update_worker(self, worker):
+        self.model_entry.configure(state="disabled" if worker == "Auto" else "normal")
+        if worker == "Auto":
+            self.model.set("")
+
     def _update_mode(self, _value=None):
         self.mode_hint.configure(
             text="Changes run in an isolated Git worktree." if MODES[self.mode.get()] == "write"
@@ -283,7 +292,7 @@ class QueueWindow(tk.Toplevel):
         try:
             task_id = self.queue.add(
                 cwd=str(cwd), prompt=self.prompt.get("1.0", "end-1c").strip(),
-                worker=WORKERS[self.worker.get()], mode=MODES[self.mode.get()],
+                worker=self.worker.get().lower(), mode=MODES[self.mode.get()],
                 model=self.model.get().strip(), schedule=schedule, after_id=after_id,
                 daily_time=self.daily.get().strip() if schedule == "daily" else "",
                 pools=self.get_pools(), now=int(time.time()),
@@ -359,6 +368,11 @@ class QueueWindow(tk.Toplevel):
             return "Waiting for the predecessor to succeed"
         if task["due_at"] and task["due_at"] > time.time():
             return "Waiting for the scheduled time"
+        if task["worker"] == "auto":
+            choice = select_worker("auto", self.pools, *self.saved_reserves, int(time.time()))
+            if choice:
+                return f"Auto currently favors {choice.capitalize()}"
+            return "Waiting for an installed worker with quota above both reserves"
         five, weekly = pool.get("rem_5h"), pool.get("rem_7d")
         if five is None or weekly is None:
             return "Waiting for quota data"

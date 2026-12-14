@@ -80,6 +80,10 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
 
 Open **Queue** in the overlay header. Choose a project folder, worker, and mode. Type a prompt or load a Markdown file, choose a schedule, then click **Queue task**. An empty model field uses that worker's standard model from `.env`.
 
+Choose **Auto** to let the usage advisor pick Claude, Codex, or Gemini at launch. It checks installed CLIs and both reserves, then weighs remaining usage, weekly pace, upcoming resets, and the existing preference for healthy Claude usage. Each run uses the selected worker's standard model. Run history records the choice. Pick a specific worker to pin a provider or model.
+
+For Auto reset schedules, the earliest known 5-hour reset among installed providers triggers a fresh selection. **Every 5h reset** can therefore run several times within five hours. If no worker qualifies, the task waits. A failed launch is recorded without retrying the prompt on another provider.
+
 | Schedule | Behavior |
 | --- | --- |
 | When quota allows | Runs once after a successful usage refresh with enough quota. |
@@ -106,7 +110,7 @@ Create `%USERPROFILE%\.ai-usage-tracker\inbox` and move a completed UTF-8 `.md` 
 Review the latest changes and list missing tests in priority order.
 ```
 
-Use `codex`, `claude`, or `gemini`. The defaults are `review` and `reset`. Other schedules are `available`, `every_reset`, `daily` with `"daily_time":"02:30"`, and `after` with `"after_id":1`. Optional `model` overrides the standard model.
+Use `"worker":"auto"` or choose `codex`, `claude`, or `gemini`. The defaults are `review` and `reset`. Other schedules are `available`, `every_reset`, `daily` with `"daily_time":"02:30"`, and `after` with `"after_id":1`. Optional `model` requires a specific worker.
 
 Files in this inbox can launch tasks automatically. Keep it private. Originals move to `imported` with an adjacent `.error.txt` for invalid files. Prompts, results, logs, and worktrees remain locally in `%USERPROFILE%\.ai-usage-tracker` under `queue.db` and `runs`.
 
