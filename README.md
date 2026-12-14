@@ -76,6 +76,40 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
 - **Right-Click Tray Menu:** Show/Hide Overlay (or Window), Refresh Now, Show Usage Advisor, Completion Sound, Overlay Mode, Always on Top, Start with Windows, Open Data Folder, Quit.
 - **Start with Windows:** Toggle in `⚙` or the tray menu to manage `AIUsageTracker.vbs` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\` (starts minimized via `--minimized`).
 
+## Overnight task queue
+
+Open **Queue** in the overlay header. Choose a project folder, worker, and mode. Type a prompt or load a Markdown file, choose a schedule, then click **Queue task**. An empty model field uses that worker's standard model from `.env`.
+
+| Schedule | Behavior |
+| --- | --- |
+| When quota allows | Runs once after a successful usage refresh with enough quota. |
+| Next 5h reset | Waits for the next known window end. If the tracker has no reset time yet, it waits until one is observed. |
+| Every 5h reset | Repeats once per observed reset. |
+| Daily | Runs at the chosen local time. Missed runs catch up once. |
+| After task succeeds | Enter the earlier task's ID. Any successful run of that task unlocks this one. |
+
+Keep the PC awake and the tracker running. Minimizing to the tray works. The tracker checks for due tasks every 30 seconds and refreshes usage before starting one. It runs one eligible task at a time, oldest first.
+
+Both 5-hour and weekly remaining percentages must exceed the reserves (20% each by default). These checks govern starts. A running task can consume more than the reserve. Codex requires a recorded quota snapshot. Claude and Gemini use the overlay's estimates. Choose **Daily** to target a specific clock time.
+
+**Review** asks the worker to inspect the selected folder in its read-only or planning mode. **Write** starts a new detached Git worktree at the repository's committed HEAD for each run. Uncommitted edits and previous tasks' worktrees are excluded. Review the worktree shown in **Run history** before integrating changes. Use only trusted projects and prompts. Workers use your local CLI sign-ins and permissions.
+
+**Pause queue** blocks new launches. **Cancel task** stops the selected task, including future repeats. Quitting stops the current run. Interrupted work requires review and manual resubmission. Runs time out after 10 minutes. The optional Windows sync job does not launch workers or wake the computer.
+
+### Drop a Markdown task
+
+Create `%USERPROFILE%\.ai-usage-tracker\inbox` and move a completed UTF-8 `.md` file into it. The first line must be a JSON object. The rest is the prompt.
+
+```md
+{"cwd":"C:/projects/example","worker":"codex","mode":"review","schedule":"reset"}
+
+Review the latest changes and list missing tests in priority order.
+```
+
+Use `codex`, `claude`, or `gemini`. The defaults are `review` and `reset`. Other schedules are `available`, `every_reset`, `daily` with `"daily_time":"02:30"`, and `after` with `"after_id":1`. Optional `model` overrides the standard model.
+
+Files in this inbox can launch tasks automatically. Keep it private. Originals move to `imported` with an adjacent `.error.txt` for invalid files. Prompts, results, logs, and worktrees remain locally in `%USERPROFILE%\.ai-usage-tracker` under `queue.db` and `runs`.
+
 ## General Programmer Router (`delegate.py`)
 
 ### Why Skill + CLI Instead of an MCP Server

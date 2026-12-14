@@ -1,0 +1,275 @@
+"""Persistent, quota-aware scheduling for the task queue."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Iterator
+
+
+RESET_SCHEDULES = {"reset", "every_reset"}
+SCHEDULES = RESET_SCHEDULES | {"available", "daily", "after"}
+
+
+def _daily_due(daily_time: str, now: int, *, previous: int | None = None) -> int:
+    hour, minute = map(int, daily_time.split(":"))
+    today = datetime.fromtimestamp(now)
+    due = today.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    if int(due.timestamp()) < now or (
+        previous is not None and datetime.fromtimestamp(previous).date() == due.date()
+    ):
+        due += timedelta(days=1)
+    return int(due.timestamp())
+
+
+class TaskQueue:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as con:
+            con.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY,
+                    cwd TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    worker TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    schedule TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    due_at INTEGER,
+                    after_id INTEGER REFERENCES tasks(id),
+                    daily_time TEXT NOT NULL,
+                    reset_after INTEGER NOT NULL,
+                    cancel_requested INTEGER NOT NULL DEFAULT 0,
+                    result TEXT NOT NULL DEFAULT ''
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_running_task
+                    ON tasks(status) WHERE status = 'running';
+                CREATE TABLE IF NOT EXISTS task_history (
+                    id INTEGER PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id),
+                    status TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    finished_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS task_history_by_task
+                    ON task_history(task_id, status);
+                CREATE TABLE IF NOT EXISTS queue_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    five INTEGER NOT NULL DEFAULT 20,
+                    weekly INTEGER NOT NULL DEFAULT 20
+                );
+                INSERT OR IGNORE INTO queue_settings (id) VALUES (1);
+                """
+            )
+
+    @contextmanager
+    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        con = sqlite3.connect(self.path, timeout=10)
+        con.row_factory = sqlite3.Row
+        try:
+            with con:
+                if write:
+                    con.execute("BEGIN IMMEDIATE")
+                yield con
+        finally:
+            con.close()
+
+    @staticmethod
+    def _settings(con: sqlite3.Connection) -> dict[str, Any]:
+        settings = dict(con.execute("SELECT paused, five, weekly FROM queue_settings").fetchone())
+        settings["paused"] = bool(settings["paused"])
+        return settings
+
+    def settings(self) -> dict[str, Any]:
+        with self._connect() as con:
+            return self._settings(con)
+
+    def pending(self, now: int) -> bool:
+        """Avoid extra log scans while all known deadlines are in the future."""
+        with self._connect() as con:
+            return bool(con.execute(
+                """SELECT 1 FROM queue_settings WHERE paused = 0
+                   AND EXISTS (
+                       SELECT 1 FROM tasks WHERE status = 'queued' AND (
+                           due_at <= ? OR EXISTS (
+                               SELECT 1 FROM task_history
+                               WHERE task_id = tasks.after_id AND status = 'done'
+                           )
+                       )
+                   )""", (now,)
+            ).fetchone())
+
+    def set_paused(self, paused: bool) -> None:
+        with self._connect(write=True) as con:
+            con.execute("UPDATE queue_settings SET paused = ?", (int(paused),))
+
+    def set_reserves(self, five: int, weekly: int) -> None:
+        if not (0 <= five <= 100 and 0 <= weekly <= 100):
+            raise ValueError("Reserves must be between 0 and 100")
+        with self._connect(write=True) as con:
+            con.execute("UPDATE queue_settings SET five = ?, weekly = ?", (five, weekly))
+
+    @staticmethod
+    def _reset_due(pool: dict, after: int) -> int | None:
+        reset = pool.get("resets_5h_at")
+        return int(reset) if reset is not None and reset > after else None
+
+    def add(
+        self, *, cwd: str, prompt: str, worker: str, mode: str, schedule: str,
+        model: str = "", after_id: int | None = None, daily_time: str = "",
+        pools: dict, now: int,
+    ) -> int:
+        if worker not in ("codex", "claude", "gemini") or mode not in ("review", "write"):
+            raise ValueError("Invalid worker or task mode")
+        if not isinstance(schedule, str) or schedule not in SCHEDULES:
+            raise ValueError("Invalid schedule")
+        if not isinstance(cwd, str) or not isinstance(prompt, str):
+            raise ValueError("Working directory and prompt must be text")
+        if not cwd.strip() or not prompt.strip():
+            raise ValueError("Working directory and prompt are required")
+        if not isinstance(model, str) or not isinstance(daily_time, str):
+            raise ValueError("Model and daily time must be text")
+
+        due_at = None
+        if schedule in RESET_SCHEDULES:
+            due_at = self._reset_due(pools.get(worker, {}), now)
+        elif schedule == "daily":
+            if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", daily_time):
+                raise ValueError("Daily time must use HH:MM")
+            due_at = _daily_due(daily_time, now)
+        elif schedule == "available":
+            due_at = now
+
+        with self._connect(write=True) as con:
+            if schedule == "after":
+                if type(after_id) is not int or not 0 < after_id < 2**63:
+                    raise ValueError("Predecessor task ID must be a positive integer")
+                if not con.execute("SELECT 1 FROM tasks WHERE id = ?", (after_id,)).fetchone():
+                    raise ValueError("Select an existing predecessor task")
+            else:
+                after_id = None
+            cursor = con.execute(
+                """INSERT INTO tasks (cwd, prompt, worker, mode, model, schedule, due_at,
+                                      after_id, daily_time, reset_after)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cwd, prompt, worker, mode, model, schedule, due_at, after_id, daily_time, now),
+            )
+            return int(cursor.lastrowid)
+
+    def claim(self, pools: dict, now: int) -> dict | None:
+        with self._connect(write=True) as con:
+            settings = self._settings(con)
+            running = con.execute("SELECT 1 FROM tasks WHERE status = 'running'").fetchone()
+            rows = con.execute(
+                """SELECT tasks.* FROM tasks WHERE status = 'queued' AND (
+                       schedule != 'after' OR EXISTS (
+                           SELECT 1 FROM task_history
+                           WHERE task_id = tasks.after_id AND status = 'done'
+                       )
+                   ) ORDER BY id"""
+            ).fetchall()
+            claimed = None
+            for task in rows:
+                pool = pools.get(task["worker"])
+                if pool is None:
+                    continue
+                due_at = task["due_at"]
+                if task["schedule"] in RESET_SCHEDULES and due_at is None:
+                    due_at = self._reset_due(pool, task["reset_after"])
+                    if due_at is None:
+                        continue
+                    con.execute("UPDATE tasks SET due_at = ? WHERE id = ?", (due_at, task["id"]))
+                if settings["paused"] or running or claimed:
+                    continue
+                if due_at is not None and due_at > now:
+                    continue
+                if not all(
+                    pool.get(key) is not None and pool[key] > settings[reserve]
+                    for key, reserve in (("rem_5h", "five"), ("rem_7d", "weekly"))
+                ):
+                    continue
+                con.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["id"],))
+                claimed = dict(task, status="running", due_at=due_at)
+            return claimed
+
+    @staticmethod
+    def _complete(
+        con: sqlite3.Connection, task: sqlite3.Row, status: str, result: str, now: int,
+    ) -> None:
+        task_id = task["id"]
+        if task["cancel_requested"]:
+            status = "cancelled"
+        con.execute(
+            "INSERT INTO task_history (task_id, status, result, finished_at) VALUES (?, ?, ?, ?)",
+            (task_id, status, result, now),
+        )
+        due_at = task["due_at"]
+        if status in {"done", "failed"}:
+            if task["schedule"] == "daily":
+                status, due_at = "queued", _daily_due(task["daily_time"], now, previous=due_at)
+            elif task["schedule"] == "every_reset":
+                status, due_at = "queued", None
+        con.execute(
+            """UPDATE tasks SET status = ?, due_at = ?, reset_after = ?,
+                                result = ?, cancel_requested = 0 WHERE id = ?""",
+            (status, due_at, now, result, task_id),
+        )
+
+    def finish(self, task_id: int, status: str, result: str, now: int) -> None:
+        if status not in {"done", "failed", "cancelled"}:
+            raise ValueError("Invalid task outcome")
+        with self._connect(write=True) as con:
+            task = con.execute(
+                "SELECT * FROM tasks WHERE id = ? AND status = 'running'", (task_id,),
+            ).fetchone()
+            if task:
+                self._complete(con, task, status, result, now)
+
+    def cancel(self, task_id: int) -> None:
+        with self._connect(write=True) as con:
+            task = con.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if task and task["status"] == "running":
+                con.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (task_id,))
+            elif task and task["status"] == "queued":
+                self._complete(con, task, "cancelled", "Cancelled", int(time.time()))
+
+    def cancelled(self, task_id: int) -> bool:
+        with self._connect() as con:
+            task = con.execute(
+                "SELECT status, cancel_requested FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+            return bool(task and (task["cancel_requested"] or task["status"] == "cancelled"))
+
+    def recover(self, now: int | None = None) -> None:
+        """Resolve an abandoned claim after gaining exclusive ownership of the worker."""
+        if now is None:
+            now = int(time.time())
+        with self._connect(write=True) as con:
+            task = con.execute("SELECT * FROM tasks WHERE status = 'running'").fetchone()
+            if task:
+                self._complete(con, task, "interrupted", "Tracker stopped during execution", now)
+
+    def tasks(self) -> list[dict]:
+        with self._connect() as con:
+            return [
+                dict(row) for row in con.execute(
+                    """SELECT id, cwd, prompt, worker, mode, model, schedule, status, due_at,
+                              after_id, daily_time, result, cancel_requested FROM tasks ORDER BY id"""
+                )
+            ]
+
+    def history(self) -> list[dict]:
+        with self._connect() as con:
+            return [
+                dict(row) for row in con.execute(
+                    "SELECT task_id, status, result, finished_at FROM task_history ORDER BY id DESC"
+                )
+            ]

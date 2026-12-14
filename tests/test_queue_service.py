@@ -1,0 +1,122 @@
+"""Integration checks using temporary user state and no live model calls."""
+
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from queue_service import QueueService, worker_pools
+
+
+class QueueServiceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.service = QueueService(self.root)
+        self.queue = self.service.queue
+        self.pools = {"claude": {"rem_5h": 80, "rem_7d": 60, "resets_5h_at": None}}
+
+    def add(self):
+        return self.queue.add(cwd=str(self.root), prompt="Check", worker="claude", mode="review",
+                              schedule="available", pools=self.pools, now=int(time.time()))
+
+    def wait_for_worker(self):
+        self.service._worker.join(timeout=5)
+        self.assertFalse(self.service.busy())
+
+    def test_codex_requires_real_limits(self):
+        advice = {"codex": {}, "claude_code": {}, "antigravity_gemini": {}}
+        self.assertNotIn("codex", worker_pools(advice, None))
+        limits = dict(primary_used_pct=0, secondary_used_pct=20, primary_resets_at=1)
+        self.assertNotIn("codex", worker_pools(advice, limits))
+        limits["secondary_resets_at"] = 2
+        self.assertIn("codex", worker_pools(advice, limits))
+
+    def test_minimized_overlay_queues_and_dispatches_only_after_clean_sync(self):
+        import copy
+        from config import DEFAULT_CONFIG
+        from db import UsageDB
+        from overlay import UsageOverlayApp
+
+        with (
+            patch.object(UsageOverlayApp, "_start_tray"),
+            patch.object(UsageOverlayApp, "trigger_sync"),
+            patch("overlay.save_config"),
+            patch("queue_service.run_task", return_value=("done", "Review finished")) as run,
+        ):
+            app = UsageOverlayApp(
+                UsageDB(self.root / "usage.db"), copy.deepcopy(DEFAULT_CONFIG),
+                start_minimized=True, claude_status_dir=self.root / "status",
+                dismissed_path=self.root / "dismissed.json", queue_service=self.service,
+            )
+            try:
+                app._show_queue()
+                window = app._queue_window
+                window.withdraw()
+                window.cwd.set(str(self.root))
+                window.worker.set("Claude")
+                window.prompt.insert("1.0", "Review the folder")
+                window._add_task()
+                app._can_dispatch = True
+                app._on_sync_done({"errors": ["sync failed"]})
+                run.assert_not_called()
+                app._on_sync_done({"errors": []})
+                self.wait_for_worker()
+                window.refresh()
+                self.assertEqual(window.history[0]["result"], "Review finished")
+                run.assert_called_once()
+            finally:
+                app.quit_app()
+
+    def test_markdown_drop_is_imported_once_and_invalid_file_is_preserved(self):
+        inbox = self.root / "inbox"
+        inbox.mkdir()
+        header = json.dumps({"cwd": str(self.root), "worker": "claude"})
+        (inbox / "prompt.md").write_text(header + "\nReview the README", encoding="utf-8")
+        (inbox / "bad.md").write_text("invalid", encoding="utf-8")
+        self.assertTrue(self.service.needs_sync())
+        with patch("queue_service.run_task") as run:
+            self.service.dispatch(self.pools)
+            self.service.dispatch(self.pools)
+            run.assert_not_called()
+        task, = self.queue.tasks()
+        self.assertEqual((task["prompt"], task["mode"], task["schedule"]),
+                         ("Review the README", "review", "reset"))
+        self.assertEqual(len(list((self.root / "imported").glob("*.md"))), 2)
+        self.assertEqual(len(list((self.root / "imported").glob("*.error.txt"))), 1)
+
+    def test_only_one_launch_per_refresh_and_errors_recorded(self):
+        self.add()
+        self.add()
+        with patch("queue_service.run_task", side_effect=RuntimeError("offline")) as run:
+            self.service.dispatch(self.pools)
+            self.wait_for_worker()
+            self.service.dispatch({"claude": {"rem_5h": 10, "rem_7d": 60}})
+            run.assert_called_once()
+        self.assertEqual([t["status"] for t in self.queue.tasks()], ["failed", "queued"])
+        self.assertIn("offline", self.queue.history()[0]["result"])
+
+    def test_shutdown_stops_active_run_and_prevents_next_launch(self):
+        self.add()
+        self.add()
+        ready = threading.Event()
+        release = threading.Event()
+
+        def execute(task, path, cancelled):
+            ready.set()
+            release.wait(5)
+            return ("cancelled" if cancelled() else "done"), "stopped"
+
+        with patch("queue_service.run_task", side_effect=execute) as run:
+            self.service.dispatch(self.pools)
+            self.assertTrue(ready.wait(5))
+            self.service.shutdown()
+            release.set()
+            self.wait_for_worker()
+            self.service.dispatch(self.pools)
+            run.assert_called_once()
+        self.assertEqual(self.queue.history()[0]["status"], "cancelled")

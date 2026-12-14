@@ -11,7 +11,10 @@ from pathlib import Path
 import threading
 import time
 import tkinter as tk
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from queue_service import QueueService
 
 from advisor import compute_advice, compute_daily_tank
 from claude_status import (
@@ -215,8 +218,12 @@ class UsageOverlayApp:
         start_minimized: bool = False,
         claude_status_dir: Path | None = None,
         dismissed_path: Path | None = None,
+        queue_service: QueueService | None = None,
     ) -> None:
         self.db = db
+        self._queue_service = queue_service
+        self._queue_window: tk.Toplevel | None = None
+        self._queue_pools: dict = {}
         self.cfg = cfg
         self.start_minimized = start_minimized
         self._overlay_mode = bool(cfg.get("overlay_mode", True))
@@ -282,6 +289,8 @@ class UsageOverlayApp:
         self._schedule_claude_status_poll()
         self.trigger_sync()
         self._schedule_auto_sync()
+        if self._queue_service:
+            self.root.after(30000, self._queue_tick)
 
     def _build_ui(self) -> None:
         self.container = tk.Frame(self.root, bg=BG_MAIN, bd=0, highlightthickness=0)
@@ -303,6 +312,8 @@ class UsageOverlayApp:
         self.title_lbl = tk.Label(left_hdr, text="AI Usage", font=(FONT_FAMILY, 11, "bold"), fg=FG_TEXT, bg=BG_MAIN)
         self.title_lbl.pack(side="left")
 
+        if self._queue_service:
+            self.btn_queue = self._make_icon_btn(right_hdr, "Queue", self._show_queue)
         self.btn_overlay_mode = self._make_icon_btn(right_hdr, "⧉", self.toggle_overlay_mode)
         self.btn_top = self._make_icon_btn(right_hdr, "📌", self.toggle_topmost)
         self.btn_settings = self._make_icon_btn(right_hdr, "⚙", self.toggle_settings)
@@ -1060,6 +1071,10 @@ class UsageOverlayApp:
             "resets_5h_at": codex_r5,
             "resets_7d_at": codex_r7,
         }
+        if self._queue_service:
+            from queue_service import worker_pools
+
+            self._queue_pools = worker_pools(advice_pools, rl)
         tank = compute_daily_tank(
             advice_pools,
             now_ts=now_ts,
@@ -1395,11 +1410,32 @@ class UsageOverlayApp:
         else:
             self.status_dot.configure(fg=ACCENT_CODEX)
 
+    def _show_queue(self) -> None:
+        from queue_window import QueueWindow
+
+        if self._queue_window is None or not self._queue_window.winfo_exists():
+            self._queue_window = QueueWindow(
+                self.root, self._queue_service.queue, lambda: {} if self._last_errors else self._queue_pools,
+                on_change=self.trigger_sync,
+            )
+        self._queue_window.deiconify()
+        self._queue_window.lift()
+        self._queue_window.focus_set()
+
+    def _queue_tick(self) -> None:
+        if self._quitting:
+            return
+        self.root.after(30000, self._queue_tick)
+        if self._queue_service.needs_sync():
+            self.trigger_sync()
+
     def trigger_sync(self) -> None:
         """Run incremental log sync on a background thread."""
         if self._sync_in_progress or self._quitting:
             return
         self._sync_in_progress = True
+        # A sync begun mid-run may miss the worker's final usage.
+        self._can_dispatch = self._queue_service and not self._queue_service.busy()
         self._update_status_dot()
 
         def worker() -> None:
@@ -1422,6 +1458,8 @@ class UsageOverlayApp:
         self._last_synced_at = res.get("synced_at", int(time.time()))
         self._last_errors = res.get("errors") or []
         self.refresh_view()
+        if self._can_dispatch and not self._last_errors:
+            self._queue_service.dispatch(self._queue_pools)
 
     def _schedule_auto_sync(self) -> None:
         if self._quitting:
@@ -1665,6 +1703,8 @@ class UsageOverlayApp:
         if self._quitting:
             return
         self._quitting = True
+        if self._queue_service:
+            self._queue_service.shutdown()
         for job_id in (self._status_poll_after_id, self._auto_sync_after_id, self._configure_save_after_id):
             if job_id is not None:
                 try:

@@ -6,6 +6,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import datetime
+from pathlib import Path
 import sys
 
 from config import DB_PATH, DEFAULT_LIMITS, load_config
@@ -126,8 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from overlay import UsageOverlayApp
+    from queue_service import QueueService
 
-    app = UsageOverlayApp(db=db, cfg=cfg, start_minimized=args.minimized)
+    # Only the mutex owner can recover or dispatch unattended tasks.
+    service = QueueService(Path.home() / ".ai-usage-tracker")
+    app = UsageOverlayApp(db=db, cfg=cfg, start_minimized=args.minimized, queue_service=service)
     app.run()
     return 0
 

@@ -1,0 +1,151 @@
+"""Tests for persistent quota-aware task scheduling."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+import tempfile
+from threading import Barrier
+import unittest
+
+from task_queue import TaskQueue
+
+
+NOW = 1_800_000_000
+
+
+def pools(five=50, weekly=50, reset=None):
+    return {"codex": {"rem_5h": five, "rem_7d": weekly, "resets_5h_at": reset}}
+
+
+class TestTaskQueue(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "queue.db"
+        self.queue = TaskQueue(self.path)
+
+    def add(self, **kwargs):
+        fields = dict(cwd="project", prompt="Review the project", worker="codex",
+                      mode="review", schedule="available", pools=pools(), now=NOW)
+        return self.queue.add(**(fields | kwargs))
+
+    def test_persistent_pause_and_reserves_gate_both_windows(self):
+        task_id = self.add()
+        self.queue.set_reserves(25, 40)
+        self.queue.set_paused(True)
+        reopened = TaskQueue(self.path)
+        self.assertEqual(reopened.settings(), {"paused": True, "five": 25, "weekly": 40})
+        self.assertFalse(reopened.pending(NOW))
+        self.assertIsNone(reopened.claim(pools(), NOW))
+        reopened.set_paused(False)
+        self.assertTrue(reopened.pending(NOW))
+        self.assertIsNone(reopened.claim(pools(five=25), NOW))
+        self.assertIsNone(reopened.claim(pools(weekly=40), NOW))
+        self.assertIsNone(reopened.claim(pools(weekly=None), NOW))
+        self.assertIsNone(reopened.claim({}, NOW))
+        self.assertEqual(reopened.claim(pools(26, 41), NOW)["id"], task_id)
+
+    def test_invalid_metadata_is_rejected_before_insert(self):
+        for fields in (
+            {"model": []},
+            {"daily_time": 930},
+            {"schedule": "daily", "daily_time": "9:30"},
+            {"schedule": "after", "after_id": True},
+            {"schedule": "after", "after_id": 2**63},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.add(**fields)
+        self.assertEqual(self.queue.tasks(), [])
+
+    def test_separate_connections_can_claim_only_one_global_task(self):
+        first = self.add()
+        second = self.add(worker="claude")
+        available = pools()
+        available["claude"] = available["codex"]
+        barrier = Barrier(2)
+
+        def claim():
+            queue = TaskQueue(self.path)
+            barrier.wait(timeout=10)
+            return queue.claim(available, NOW)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            claims = list(executor.map(lambda _: claim(), range(2)))
+        self.assertEqual([task["id"] for task in claims if task is not None], [first])
+        self.queue.finish(first, "done", "Reviewed", NOW + 1)
+        self.assertEqual(self.queue.claim(available, NOW + 1)["id"], second)
+
+    def test_reset_observed_while_paused_and_consumed_once(self):
+        task_id = self.add(schedule="every_reset")
+        self.assertIsNone(self.queue.claim(pools(), NOW))
+        self.queue.set_paused(True)
+        self.assertIsNone(self.queue.claim(pools(reset=NOW + 60), NOW))
+        self.assertEqual(self.queue.tasks()[0]["due_at"], NOW + 60)
+        self.queue.set_paused(False)
+        self.assertIsNone(self.queue.claim(pools(), NOW + 59))
+        self.assertEqual(self.queue.claim(pools(), NOW + 60)["id"], task_id)
+        self.queue.finish(task_id, "done", "First reset", NOW + 61)
+        self.assertIsNone(self.queue.claim(pools(reset=NOW + 60), NOW + 70))
+        self.assertIsNone(self.queue.claim(pools(reset=NOW + 120), NOW + 70))
+        self.assertEqual(self.queue.claim(pools(), NOW + 120)["id"], task_id)
+
+    def test_one_shot_reset_keeps_due_date_while_waiting_for_reserve(self):
+        due = NOW + 60
+        task_id = self.add(schedule="reset", pools=pools(reset=due))
+        self.assertFalse(self.queue.pending(NOW))
+        self.assertTrue(self.queue.pending(due))
+        self.assertIsNone(self.queue.claim(pools(weekly=19, reset=NOW + 120), due))
+        self.assertEqual(self.queue.claim(pools(reset=NOW + 120), due + 1)["id"], task_id)
+        self.queue.finish(task_id, "done", "Finished", due + 2)
+        self.assertIsNone(self.queue.claim(pools(), due + 60))
+
+    def test_daily_uses_local_time_and_skips_missed_occurrences(self):
+        today = int(datetime(2026, 6, 1, 9, 30).timestamp())
+        task_id = self.add(schedule="daily", daily_time="09:30", now=today - 60)
+        self.assertIsNone(self.queue.claim(pools(), today - 1))
+        later = int(datetime(2026, 6, 3, 11).timestamp())
+        self.assertEqual(self.queue.claim(pools(), later)["id"], task_id)
+        self.queue.finish(task_id, "done", "Finished", later)
+        next_due = int(datetime(2026, 6, 4, 9, 30).timestamp())
+        self.assertEqual(self.queue.tasks()[0]["due_at"], next_due)
+        self.assertIsNone(self.queue.claim(pools(), later))
+        self.assertEqual(self.queue.claim(pools(), next_due)["id"], task_id)
+
+    def test_dependencies_require_success_and_can_follow_recurring_tasks(self):
+        first = self.add(schedule="every_reset", pools=pools(reset=NOW + 1))
+        second = self.add(schedule="after", after_id=first)
+        with self.assertRaises(ValueError):
+            self.add(schedule="after", after_id=1000)
+        self.assertEqual(self.queue.claim(pools(), NOW + 1)["id"], first)
+        self.queue.finish(first, "failed", "Failed", NOW + 1)
+        self.assertIsNone(self.queue.claim(pools(), NOW + 2))
+        self.assertEqual(self.queue.claim(pools(reset=NOW + 3), NOW + 3)["id"], first)
+        self.queue.finish(first, "done", "Finished", NOW + 3)
+        self.assertEqual(self.queue.claim(pools(), NOW + 4)["id"], second)
+
+    def test_cancellation_retains_slot_until_worker_stops(self):
+        first = self.add()
+        second = self.add()
+        third = self.add()
+        self.queue.cancel(second)
+        self.assertEqual(self.queue.claim(pools(), NOW)["id"], first)
+        self.queue.cancel(first)
+        self.assertTrue(self.queue.cancelled(first))
+        self.assertIsNone(self.queue.claim(pools(), NOW))
+        self.queue.finish(first, "done", "Worker exited", NOW + 1)
+        self.assertEqual(self.queue.claim(pools(), NOW + 2)["id"], third)
+        self.assertEqual(
+            [(row["task_id"], row["status"]) for row in self.queue.history()],
+            [(first, "cancelled"), (second, "cancelled")],
+        )
+
+    def test_startup_recovery_records_interruption_once_without_retrying(self):
+        task_id = self.add(mode="write")
+        self.queue.claim(pools(), NOW)
+        reopened = TaskQueue(self.path)
+        reopened.recover(NOW + 1)
+        reopened.recover(NOW + 2)
+        self.assertEqual(reopened.tasks()[0]["status"], "interrupted")
+        self.assertEqual(reopened.history()[0]["task_id"], task_id)
+        self.assertEqual(len(reopened.history()), 1)
+        self.assertIsNone(reopened.claim(pools(), NOW + 2))
