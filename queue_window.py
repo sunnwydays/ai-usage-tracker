@@ -22,7 +22,7 @@ GREEN = "#34D399"
 FONT = "Segoe UI"
 
 WORKERS = {"Codex": "codex", "Claude": "claude", "Gemini": "gemini"}
-MODES = {"Write": "direct", "Write in work tree": "write", "Plan": "review"}
+MODES = {"Write": "direct", "Write in worktree": "write", "Plan": "review"}
 IN_MINUTES, AT_TIME = "In x min", "At x o'clock"
 SCHEDULES = {
     IN_MINUTES: "once",
