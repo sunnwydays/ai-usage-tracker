@@ -30,7 +30,7 @@ Built with Python 3.12 stdlib (`tkinter`, `sqlite3`, `ctypes` Win32 tray) and `P
 ## How the Usage Overlay Works
 
 ### 1. Incremental Log Sync (`parsers.py` -> `db.py`)
-Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`), the background sync worker checks `(mtime, size)` of local session logs and parses only new or modified files into a local SQLite database (`data/usage.db` in WAL mode).
+Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking **Refresh** in Settings), the background sync worker checks `(mtime, size)` of local session logs and parses only new or modified files into a local SQLite database (`data/usage.db` in WAL mode).
 
 | Provider | Local Log Source | How It Is Parsed |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ Every **5 minutes** (`refresh_seconds: 300`, or immediately when clicking `↻`)
   - **Anchored windows:** Respects known reset timestamps (`reset_anchors` in `data/config.json`) until the reset time passes.
   - **Fixed weekly rollovers:** Pools with `weekly_fixed: true` automatically advance 7 days at each rollover.
   - **Daily scheduled 5h triggers:** Optional `daily_5h_triggers` (e.g., `["05:05", "10:15", "15:25"]` for Claude Code) open scheduled 5-hour buckets automatically; otherwise a new 5-hour bucket starts on your first message after the previous bucket expires.
-- **Usage Advisor (`✦`):** Local, zero-token, usage-only helper showing **Use first** and **Split** based on remaining 5h/7d headroom, weekly reset pace, and your preference for Claude Code when healthy (`>= 25%` 7d and `>= 20%` 5h).
+- **Usage Advisor:** Local, zero-token, usage-only helper showing **Use first** and **Split** based on remaining 5h/7d headroom, weekly reset pace, and your preference for Claude Code when healthy (`>= 25%` 7d and `>= 20%` 5h).
 
 ### 3. Live Completion Alerts, Chimes & Focus Auto-Dismissal (`claude_status.py`)
 The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-status\` every 600ms via `root.after` to show live turn completion across all four cards:
@@ -67,10 +67,9 @@ The overlay polls per-session status files in `%USERPROFILE%\.claude\claude-stat
 
 - **Pin on Windows 11 Taskbar:** Click the `^` overflow chevron near the clock and drag the dark 3-bar icon directly onto the taskbar for one-click toggling.
 - **Header Buttons:**
-  - `✦` — Toggle the **Usage Advisor** card.
-  - `↻` — Sync logs immediately.
+  - `⧉` — Toggle between the all-desktops overlay and a single-desktop window with a taskbar icon and Alt+Tab.
   - `📌` — Toggle Always on Top.
-  - `⚙` — Open **Calibrate**, Opacity slider, **Completion sound** (+ **Test**), **Auto-dismiss on window focus**, **Overlay mode (all desktops)** (uncheck to switch to a normal single-virtual-desktop window with taskbar icon and Alt+Tab), **Start with Windows**, and **Snap Corner**.
+  - `⚙` — Open **Show Use First advisor**, **Refresh**, the opacity slider, **Completion sound** (+ **Test**), **Auto-dismiss on window focus**, **Start with Windows**, **Snap Corner**, and **Calibrate**.
   - `▾` / `▴` — Collapse / expand down to just the 44px header bar (plus a compact alert strip when notifications are active).
   - `✕` — Hide to taskbar tray (`Esc` also hides in overlay mode; left-click tray icon toggles back).
 - **Move / Snap:** Drag the header bar anywhere; double-click the header (or click **Snap Corner** in `⚙`) to dock above the bottom-right taskbar.

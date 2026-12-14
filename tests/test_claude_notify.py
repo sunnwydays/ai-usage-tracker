@@ -1439,16 +1439,18 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     app.root.update()
 
                     self.assertTrue(bool(app.root.overrideredirect()))
-                    self.assertTrue(app.overlay_mode_var.get())
+                    header_buttons = app.btn_overlay_mode.master.pack_slaves()
+                    self.assertEqual(header_buttons[header_buttons.index(app.btn_overlay_mode) + 1], app.btn_top)
+                    self.assertEqual(app.btn_overlay_mode.cget("fg"), overlay_mod.ACCENT_AG_GEMINI)
                     self.assertTrue(cfg["always_on_top"])
 
                     # Switch off overlay mode -> normal decorated window bound to one virtual desktop
-                    app.overlay_mode_var.set(False)
-                    app._on_overlay_mode_checkbox()
+                    app.btn_overlay_mode.event_generate("<Button-1>")
                     app.root.attributes("-alpha", 0.0)
                     app.root.update()
 
                     self.assertFalse(cfg["overlay_mode"])
+                    self.assertEqual(app.btn_overlay_mode.cget("fg"), overlay_mod.FG_MUTED)
                     self.assertFalse(cfg["always_on_top"])
                     self.assertFalse(bool(app.root.overrideredirect()))
                     self.assertFalse(bool(app.root.attributes("-topmost")))
@@ -1515,8 +1517,7 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     self.assertTrue(bool(app.root.attributes("-topmost")))
 
                     # Switch back to overlay mode
-                    app.overlay_mode_var.set(True)
-                    app._on_overlay_mode_checkbox()
+                    app.btn_overlay_mode.event_generate("<Button-1>")
                     app.root.attributes("-alpha", 0.0)
                     app.root.update()
                     self.assertTrue(cfg["overlay_mode"])
@@ -1548,7 +1549,7 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                 )
                 try:
                     self.assertFalse(bool(app2.root.overrideredirect()))
-                    self.assertFalse(app2.overlay_mode_var.get())
+                    self.assertEqual(app2.btn_overlay_mode.cget("fg"), overlay_mod.FG_MUTED)
                     app2.root.attributes("-alpha", 0.0)
                     app2.show_overlay()
                     app2.root.attributes("-alpha", 0.0)

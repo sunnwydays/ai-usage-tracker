@@ -303,14 +303,13 @@ class UsageOverlayApp:
         self.title_lbl = tk.Label(left_hdr, text="AI Usage", font=(FONT_FAMILY, 11, "bold"), fg=FG_TEXT, bg=BG_MAIN)
         self.title_lbl.pack(side="left")
 
-        self.btn_advisor = self._make_icon_btn(right_hdr, "✦", self.toggle_advisor)
-        self.btn_refresh = self._make_icon_btn(right_hdr, "↻", self.trigger_sync)
+        self.btn_overlay_mode = self._make_icon_btn(right_hdr, "⧉", self.toggle_overlay_mode)
         self.btn_top = self._make_icon_btn(right_hdr, "📌", self.toggle_topmost)
         self.btn_settings = self._make_icon_btn(right_hdr, "⚙", self.toggle_settings)
         self.btn_collapse = self._make_icon_btn(right_hdr, "▴" if self._collapsed else "▾", self.toggle_collapse)
         self.btn_close = self._make_icon_btn(right_hdr, "✕", self.hide_overlay)
         self._update_topmost_btn_style()
-        self._update_advisor_btn_style()
+        self._update_overlay_mode_btn_style()
         self._update_collapse_btn_style()
         if hasattr(self, "collapsed_alert_bar"):
             self._last_claude_render_sig = None
@@ -407,8 +406,8 @@ class UsageOverlayApp:
         return lbl
 
     def _btn_rest_fg(self, lbl: tk.Label) -> str:
-        if lbl is self.btn_advisor and self._advisor_open:
-            return ACCENT_ADVISOR
+        if lbl is self.btn_overlay_mode and self._overlay_mode:
+            return ACCENT_AG_GEMINI
         if lbl is self.btn_top and self.cfg.get("always_on_top", True):
             return ACCENT_AG_GEMINI
         if lbl is self.btn_settings and self._settings_open:
@@ -420,8 +419,8 @@ class UsageOverlayApp:
     def _update_topmost_btn_style(self) -> None:
         self.btn_top.configure(fg=ACCENT_AG_GEMINI if self.cfg.get("always_on_top", True) else FG_MUTED)
 
-    def _update_advisor_btn_style(self) -> None:
-        self.btn_advisor.configure(fg=ACCENT_ADVISOR if self._advisor_open else FG_MUTED)
+    def _update_overlay_mode_btn_style(self) -> None:
+        self.btn_overlay_mode.configure(fg=self._btn_rest_fg(self.btn_overlay_mode))
 
     def _update_collapse_btn_style(self) -> None:
         self.btn_collapse.configure(
@@ -565,61 +564,37 @@ class UsageOverlayApp:
         pad = tk.Frame(self.settings_frame, bg=BG_CARD)
         pad.pack(fill="x", padx=10, pady=8)
 
-        tk.Label(pad, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_CARD, anchor="w").pack(fill="x")
-        tk.Label(
-            pad,
-            text="Claude = % used · AG = % left",
-            font=(FONT_FAMILY, 7),
-            fg=FG_DIM,
+        usage_row = tk.Frame(pad, bg=BG_CARD)
+        usage_row.pack(fill="x")
+        self.advisor_var = tk.BooleanVar(value=self._advisor_open)
+        advisor_cb = tk.Checkbutton(
+            usage_row,
+            text="Show Use First advisor",
+            variable=self.advisor_var,
+            command=self.toggle_advisor,
+            font=(FONT_FAMILY, 8),
+            fg=FG_TEXT,
             bg=BG_CARD,
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
+            selectcolor=BG_BAR_TRACK,
+            activebackground=BG_CARD,
+            activeforeground=FG_TEXT,
+            bd=0,
+            highlightthickness=0,
+        )
+        advisor_cb.pack(side="left")
 
-        hdr = tk.Frame(pad, bg=BG_CARD)
-        hdr.pack(fill="x")
-        tk.Label(hdr, text="Pool", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
-        tk.Label(hdr, text="5h %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
-        tk.Label(hdr, text="7d %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
-
-        self._cal_vars: dict[str, dict[str, tk.StringVar]] = {}
-        for key, label in (
-            ("claude_code", "Claude (% used)"),
-            ("antigravity_gemini", "AG-Gem (% left)"),
-            ("antigravity_partner", "AG-Part (% left)"),
-        ):
-            row = tk.Frame(pad, bg=BG_CARD)
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=label, font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
-            v5 = tk.StringVar()
-            v7 = tk.StringVar()
-            self._cal_vars[key] = {"5h": v5, "7d": v7}
-            for var in (v5, v7):
-                ent = tk.Entry(
-                    row,
-                    textvariable=var,
-                    width=6,
-                    font=(FONT_FAMILY, 8),
-                    bg=BG_BAR_TRACK,
-                    fg=FG_TEXT,
-                    insertbackground=FG_TEXT,
-                    justify="center",
-                    bd=0,
-                )
-                ent.pack(side="left", padx=2, ipady=2)
-
-        cal_btn_row = tk.Frame(pad, bg=BG_CARD)
-        cal_btn_row.pack(fill="x", pady=(5, 4))
-
-        self.cal_hint_lbl = tk.Label(cal_btn_row, text="", font=(FONT_FAMILY, 7), fg=ACCENT_WARN, bg=BG_CARD, anchor="w")
-        self.cal_hint_lbl.pack(side="left", fill="x", expand=True)
-
-        reset_btn = tk.Label(cal_btn_row, text="Reset", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
-        reset_btn.pack(side="right", padx=(4, 0))
-        reset_btn.bind("<Button-1>", lambda _e: self._reset_calibration())
-
-        cal_btn = tk.Label(cal_btn_row, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_PILL_ACTIVE, padx=8, pady=2, cursor="hand2")
-        cal_btn.pack(side="right")
-        cal_btn.bind("<Button-1>", lambda _e: self._apply_calibration())
+        refresh_btn = tk.Label(
+            usage_row,
+            text="↻ Refresh",
+            font=(FONT_FAMILY, 8),
+            fg=FG_MUTED,
+            bg=BG_PILL,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        )
+        refresh_btn.pack(side="right")
+        refresh_btn.bind("<Button-1>", lambda _e: self.trigger_sync())
 
         # Opacity row
         op_row = tk.Frame(pad, bg=BG_CARD)
@@ -688,26 +663,6 @@ class UsageOverlayApp:
         )
         focus_cb.pack(side="left")
 
-        # Overlay mode row
-        ov_row = tk.Frame(pad, bg=BG_CARD)
-        ov_row.pack(fill="x", pady=(4, 0))
-        self.overlay_mode_var = tk.BooleanVar(value=bool(self.cfg.get("overlay_mode", True)))
-        ov_cb = tk.Checkbutton(
-            ov_row,
-            text="Overlay mode (all desktops)",
-            variable=self.overlay_mode_var,
-            command=self._on_overlay_mode_checkbox,
-            font=(FONT_FAMILY, 8),
-            fg=FG_TEXT,
-            bg=BG_CARD,
-            selectcolor=BG_BAR_TRACK,
-            activebackground=BG_CARD,
-            activeforeground=FG_TEXT,
-            bd=0,
-            highlightthickness=0,
-        )
-        ov_cb.pack(side="left")
-
         # Startup & Snap row
         act_row = tk.Frame(pad, bg=BG_CARD)
         act_row.pack(fill="x", pady=(4, 0))
@@ -731,6 +686,62 @@ class UsageOverlayApp:
         snap_btn = tk.Label(act_row, text="Snap Corner", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
         snap_btn.pack(side="right")
         snap_btn.bind("<Button-1>", lambda _e: self._snap_to_corner())
+
+        tk.Label(pad, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_CARD, anchor="w").pack(fill="x", pady=(10, 0))
+        tk.Label(
+            pad,
+            text="Claude = % used · AG = % left",
+            font=(FONT_FAMILY, 7),
+            fg=FG_DIM,
+            bg=BG_CARD,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        hdr = tk.Frame(pad, bg=BG_CARD)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Pool", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
+        tk.Label(hdr, text="5h %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
+        tk.Label(hdr, text="7d %", font=(FONT_FAMILY, 7), fg=FG_DIM, bg=BG_CARD, width=6, anchor="center").pack(side="left", padx=2)
+
+        self._cal_vars: dict[str, dict[str, tk.StringVar]] = {}
+        for key, label in (
+            ("claude_code", "Claude (% used)"),
+            ("antigravity_gemini", "AG-Gem (% left)"),
+            ("antigravity_partner", "AG-Part (% left)"),
+        ):
+            row = tk.Frame(pad, bg=BG_CARD)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text=label, font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_CARD, anchor="w").pack(side="left", fill="x", expand=True)
+            v5 = tk.StringVar()
+            v7 = tk.StringVar()
+            self._cal_vars[key] = {"5h": v5, "7d": v7}
+            for var in (v5, v7):
+                ent = tk.Entry(
+                    row,
+                    textvariable=var,
+                    width=6,
+                    font=(FONT_FAMILY, 8),
+                    bg=BG_BAR_TRACK,
+                    fg=FG_TEXT,
+                    insertbackground=FG_TEXT,
+                    justify="center",
+                    bd=0,
+                )
+                ent.pack(side="left", padx=2, ipady=2)
+
+        cal_btn_row = tk.Frame(pad, bg=BG_CARD)
+        cal_btn_row.pack(fill="x", pady=(5, 4))
+
+        self.cal_hint_lbl = tk.Label(cal_btn_row, text="", font=(FONT_FAMILY, 7), fg=ACCENT_WARN, bg=BG_CARD, anchor="w")
+        self.cal_hint_lbl.pack(side="left", fill="x", expand=True)
+
+        reset_btn = tk.Label(cal_btn_row, text="Reset", font=(FONT_FAMILY, 8), fg=FG_MUTED, bg=BG_PILL, padx=8, pady=2, cursor="hand2")
+        reset_btn.pack(side="right", padx=(4, 0))
+        reset_btn.bind("<Button-1>", lambda _e: self._reset_calibration())
+
+        cal_btn = tk.Label(cal_btn_row, text="Calibrate", font=(FONT_FAMILY, 8, "bold"), fg=FG_TEXT, bg=BG_PILL_ACTIVE, padx=8, pady=2, cursor="hand2")
+        cal_btn.pack(side="right")
+        cal_btn.bind("<Button-1>", lambda _e: self._apply_calibration())
 
     def _on_opacity_change(self, val: str) -> None:
         alpha = max(0.75, min(1.0, int(float(val)) / 100.0))
@@ -786,9 +797,6 @@ class UsageOverlayApp:
         except tk.TclError:
             return self._visible
 
-    def _on_overlay_mode_checkbox(self) -> None:
-        self.set_overlay_mode(bool(self.overlay_mode_var.get()))
-
     def toggle_overlay_mode(self) -> None:
         self.set_overlay_mode(not self._overlay_mode)
 
@@ -796,9 +804,8 @@ class UsageOverlayApp:
         enabled = bool(enabled)
         self.cfg["overlay_mode"] = enabled
         self.cfg["always_on_top"] = enabled
-        if hasattr(self, "overlay_mode_var") and self.overlay_mode_var is not None:
-            self.overlay_mode_var.set(enabled)
         self._apply_window_mode(enabled, preserve_pos=True)
+        self._update_overlay_mode_btn_style()
         self._update_topmost_btn_style()
         save_config(self.cfg)
 
@@ -1605,7 +1612,7 @@ class UsageOverlayApp:
                 self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
         else:
             self.advisor_frame.pack_forget()
-        self._update_advisor_btn_style()
+        self.advisor_var.set(self._advisor_open)
         self._reposition_if_docked()
 
     def toggle_settings(self) -> None:
@@ -1616,8 +1623,6 @@ class UsageOverlayApp:
             self.startup_var.set(is_startup_enabled())
             if hasattr(self, "auto_dismiss_focus_var"):
                 self.auto_dismiss_focus_var.set(bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
-            if hasattr(self, "overlay_mode_var") and self.overlay_mode_var is not None:
-                self.overlay_mode_var.set(bool(self.cfg.get("overlay_mode", True)))
             self.cal_hint_lbl.configure(text="")
             self.settings_frame.pack(fill="x", padx=12, pady=(0, 10))
             self.btn_settings.configure(fg=ACCENT_AG_GEMINI)
@@ -1671,7 +1676,7 @@ class UsageOverlayApp:
             self.tray.stop()
         if hasattr(self, "_cal_vars"):
             self._cal_vars.clear()
-        for attr in ("opacity_var", "startup_var", "sound_var", "auto_dismiss_focus_var", "overlay_mode_var"):
+        for attr in ("opacity_var", "startup_var", "sound_var", "auto_dismiss_focus_var", "advisor_var"):
             if hasattr(self, attr):
                 setattr(self, attr, None)
         self.root.quit()
