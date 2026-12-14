@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from task_queue import select_worker
+from task_queue import LOCAL_START_FORMAT, select_worker
 
 
 BG = "#0F1117"
@@ -24,6 +24,7 @@ WORKERS = {"Codex": "codex", "Claude": "claude", "Gemini": "gemini"}
 MODES = {"Review": "review", "Write": "write"}
 SCHEDULES = {
     "When quota allows": "available",
+    "Start once": "once",
     "Next 5h reset": "reset",
     "Every 5h reset": "every_reset",
     "Daily": "daily",
@@ -59,6 +60,8 @@ class QueueWindow(tk.Toplevel):
         self.model = tk.StringVar(self)
         self.schedule = tk.StringVar(self, "When quota allows")
         self.daily = tk.StringVar(self, "09:00")
+        self.start_at = tk.StringVar(self)
+        self.two_hours = tk.BooleanVar(self, True)
         self.after_task = tk.StringVar(self)
         self.five = tk.StringVar(self)
         self.weekly = tk.StringVar(self)
@@ -166,6 +169,15 @@ class QueueWindow(tk.Toplevel):
         self.extra_label = self._label(self.schedule_extra, "")
         self.extra_label.pack(side="left", padx=(0, gap))
         self.daily_input = self._entry(self.schedule_extra, self.daily, 7)
+        self.once_options = tk.Frame(self.schedule_extra, bg=CARD)
+        tk.Checkbutton(
+            self.once_options, text="In 2 hours", variable=self.two_hours, command=self._update_start,
+            bg=CARD, fg=TEXT, selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT,
+            font=(FONT, 9), highlightthickness=0,
+        ).pack(side="left")
+        self._label(self.once_options, "Local time (YYYY-MM-DD HH:MM)").pack(side="left", padx=gap)
+        self.start_input = self._entry(self.once_options, self.start_at, 18)
+        self.start_input.pack(side="left")
         self.after_input = self._entry(self.schedule_extra, self.after_task, 7)
         self.chat_input = self._choice(self.schedule_extra, self.chat_choice, [""], None, 50)
 
@@ -229,8 +241,12 @@ class QueueWindow(tk.Toplevel):
         result_card.rowconfigure(1, weight=1)
         self.result_label = self._label(result_card, "Task details", color=TEXT, size=10, bold=True)
         self.result_label.grid(row=0, column=0, sticky="w")
-        self.cancel_button = self._button(result_card, "Cancel task", self._cancel_task)
-        self.cancel_button.grid(row=0, column=1, sticky="e")
+        actions = tk.Frame(result_card, bg=CARD)
+        actions.grid(row=0, column=1, sticky="e")
+        self.reschedule_button = self._button(actions, "Reschedule…", self._reschedule)
+        self.reschedule_button.pack(side="left", padx=self._px(5))
+        self.cancel_button = self._button(actions, "Cancel task", self._cancel_task)
+        self.cancel_button.pack(side="left")
         self.result = self._text(result_card, 4)
         self.result.grid(row=1, column=0, sticky="nsew")
         scrollbar = tk.Scrollbar(result_card, command=self.result.yview)
@@ -257,12 +273,26 @@ class QueueWindow(tk.Toplevel):
         self.prompt.delete("1.0", "end")
         self.prompt.insert("1.0", prompt)
 
+    def _update_start(self):
+        if self.two_hours.get():
+            self.start_at.set("")
+            self.start_input.configure(state="disabled")
+        else:
+            self.start_input.configure(state="normal")
+            self.start_at.set(datetime.fromtimestamp(time.time() + 7200).strftime(LOCAL_START_FORMAT))
+            self.start_input.focus_set()
+
     def _update_schedule(self, _value=None):
+        self.once_options.pack_forget()
         self.daily_input.pack_forget()
         self.after_input.pack_forget()
         self.chat_input.pack_forget()
         schedule = SCHEDULES[self.schedule.get()]
-        if schedule == "daily":
+        if schedule == "once":
+            self.extra_label.configure(text="")
+            self.once_options.pack(side="left")
+            self._update_start()
+        elif schedule == "daily":
             self.extra_label.configure(text="Local time (HH:MM)")
             self.daily_input.pack(side="left")
         elif schedule == "after":
@@ -327,6 +357,7 @@ class QueueWindow(tk.Toplevel):
                 worker=self.worker.get().lower(), mode=MODES[self.mode.get()],
                 model=self.model.get().strip(), schedule=schedule, after_id=after_id,
                 chat=self.chats.get(self.chat_choice.get()) if schedule == "chat" else None,
+                start_at="+2h" if self.two_hours.get() else self.start_at.get().strip(),
                 daily_time=self.daily.get().strip() if schedule == "daily" else "",
                 pools=self.get_pools(), now=int(time.time()),
             )
@@ -363,6 +394,26 @@ class QueueWindow(tk.Toplevel):
         if self.on_change:
             self.on_change()
         self.refresh()
+
+    def _reschedule(self):
+        task = self._selected_record(self.task_list, self.tasks)
+        if not task:
+            return
+        if self.prompt.get("1.0", "end-1c").strip() and not messagebox.askyesno(
+            "Reschedule task", "Replace the current draft with the selected task?", parent=self
+        ):
+            return
+        self.cwd.set(task["cwd"])
+        self.worker.set(task["worker"].capitalize())
+        self._update_worker(self.worker.get())
+        self.model.set(task["model"])
+        self.mode.set(task["mode"].capitalize())
+        self._update_mode()
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", task["prompt"])
+        self.schedule.set("Start once")
+        self.two_hours.set(True)
+        self._update_schedule()
 
     def _cancel_task(self):
         task = self._selected_record(self.task_list, self.tasks)
@@ -421,6 +472,9 @@ class QueueWindow(tk.Toplevel):
     def _show_result(self):
         task = self._selected_record(self.task_list, self.tasks)
         run = self._selected_record(self.history_list, self.history)
+        self.reschedule_button.configure(
+            state="normal" if task and task["status"] in {"cancelled", "failed", "done", "interrupted"} else "disabled"
+        )
         self.cancel_button.configure(
             state="normal" if task and task["status"] in {"waiting", "queued", "running"}
             and not task.get("cancel_requested") else "disabled",

@@ -15,7 +15,23 @@ from advisor import compute_advice
 
 RESET_SCHEDULES = {"reset", "every_reset"}
 PROVIDERS = ("codex", "claude", "gemini")
-SCHEDULES = RESET_SCHEDULES | {"available", "daily", "after", "chat"}
+SCHEDULES = RESET_SCHEDULES | {"available", "once", "daily", "after", "chat"}
+LOCAL_START_FORMAT = "%Y-%m-%d %H:%M"
+
+
+def _once_due(start_at: str, now: int) -> int:
+    if start_at == "+2h":
+        return now + 7200
+    try:
+        local = datetime.strptime(start_at, LOCAL_START_FORMAT)
+        due = int(local.timestamp())
+        if datetime.fromtimestamp(due) != local:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise ValueError("Enter a valid local date and time using YYYY-MM-DD HH:MM.") from None
+    if due <= now:
+        raise ValueError("Choose a start time in the future.")
+    return due
 
 
 def _candidates(worker: str, pools: dict) -> dict:
@@ -151,7 +167,7 @@ class TaskQueue:
     def add(
         self, *, cwd: str, prompt: str, worker: str, mode: str, schedule: str,
         model: str = "", after_id: int | None = None, daily_time: str = "",
-        chat: dict | None = None,
+        chat: dict | None = None, start_at: str = "",
         pools: dict, now: int,
     ) -> int:
         if worker not in (*PROVIDERS, "auto") or mode not in ("review", "write"):
@@ -176,6 +192,8 @@ class TaskQueue:
             raise ValueError("Select a running chat first.")
         if schedule in RESET_SCHEDULES:
             due_at = self._reset_due(worker, pools, now)
+        elif schedule == "once":
+            due_at = _once_due(start_at, now)
         elif schedule == "daily":
             if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", daily_time):
                 raise ValueError("Daily time must use HH:MM")

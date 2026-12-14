@@ -87,13 +87,16 @@ For Auto reset schedules, the earliest known 5-hour reset among installed provid
 | Schedule | Behavior |
 | --- | --- |
 | When quota allows | Runs once after a successful usage refresh with enough quota. |
+| Start once | Leave **In 2 hours** checked for a delay from submission, or uncheck it and enter a future local date and time in `YYYY-MM-DD HH:MM` format. |
 | Next 5h reset | Waits for the next known window end. If the tracker has no reset time yet, it waits until one is observed. |
 | Every 5h reset | Repeats once per observed reset. |
 | Daily | Runs at the chosen local time. Missed runs catch up once. |
 | After task succeeds | Enter the earlier task's ID. Any successful run of that task unlocks this one. |
 | After chat finishes | Select a running chat by provider, project, and session ID. Its next completion unlocks this task once, subject to pause and quota checks. |
 
-For example, select **Codex** and **After chat finishes**, then pick the Claude chat working on the previous plan. The tracker listens to the same local `Stop` hook that powers the overlay. A permission request, disappearing chat, or another tab finishing won't release the task. A stop means the turn ended. It doesn't verify the work succeeded or was committed. Keep the tracker running so it sees the event before another turn overwrites it. On restart it checks retained completion records.
+To reuse a cancelled or finished task, select it in **Tasks** and click **Reschedule…**. Review the new draft and click **Queue task**. The original stays in history. **Start once** waits for the chosen time independently of chat activity. A paused queue, sleeping PC, busy worker, or low quota can delay the start. Markdown tasks accept `"schedule":"once","start_at":"+2h"` or a local date and time in `start_at`.
+
+For example, select **Codex** and **After chat finishes**, then pick the Claude chat working on the previous plan. The tracker listens to the same local `Stop` hook that powers the overlay. A permission request, disappearing chat, or another tab finishing won't release the task. A stop means the turn ended. Background commands may still be running. It doesn't verify the work succeeded or was committed. Keep the tracker running so it sees the event before another turn overwrites it. On restart it checks retained completion records.
 
 Keep the PC awake and the tracker running. Minimizing to the tray works. The tracker checks for due tasks every 30 seconds and refreshes usage before starting one. It runs one eligible task at a time, oldest first.
 

@@ -28,6 +28,29 @@ class QueueServiceTests(unittest.TestCase):
         self.service._worker.join(timeout=5)
         self.assertFalse(self.service.busy())
 
+    def test_reschedule_cancelled_task_is_a_draft_until_submitted(self):
+        import tkinter as tk
+        from queue_window import QueueWindow
+
+        self.queue.cancel(self.add())
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        window = QueueWindow(root, self.queue, lambda: self.pools)
+        window.withdraw()
+        window.task_list.selection_set(0)
+        window._select_list(window.task_list)
+        window.reschedule_button.invoke()
+        self.assertEqual(window.schedule.get(), "Start once")
+        self.assertTrue(window.two_hours.get())
+        self.assertEqual(window.prompt.get("1.0", "end-1c"), "Check")
+        self.assertEqual(len(self.queue.tasks()), 1)
+        with patch("queue_window.time.time", return_value=1800000000):
+            window._add_task()
+        original, copy = self.queue.tasks()
+        self.assertEqual(original["status"], "cancelled")
+        self.assertEqual((copy["worker"], copy["schedule"], copy["due_at"]), ("claude", "once", 1800007200))
+
     def test_codex_requires_real_limits(self):
         advice = {"codex": {}, "claude_code": {}, "antigravity_gemini": {}}
         self.assertNotIn("codex", worker_pools(advice, None))

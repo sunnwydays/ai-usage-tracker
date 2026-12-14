@@ -29,6 +29,27 @@ class TestTaskQueue(unittest.TestCase):
                       mode="review", schedule="available", pools=pools(), now=NOW)
         return self.queue.add(**(fields | kwargs))
 
+    def test_once_waits_across_restart_and_runs_only_once(self):
+        task_id = self.add(schedule="once", start_at="+2h")
+        due = NOW + 7200
+        queue = TaskQueue(self.path)
+        self.assertEqual(queue.tasks()[0]["due_at"], due)
+        self.assertFalse(queue.pending(due - 1))
+        self.assertIsNone(queue.claim(pools(), due - 1))
+        self.assertTrue(queue.pending(due))
+        self.assertIsNone(queue.claim(pools(weekly=0), due))
+        self.assertEqual(queue.claim(pools(), due + 30)["id"], task_id)
+        queue.finish(task_id, "done", "OK", due + 60)
+        self.assertIsNone(queue.claim(pools(), due + 86400))
+
+    def test_once_uses_local_date_and_rejects_invalid_or_past_times(self):
+        now = int(datetime(2026, 12, 31, 23, 59).timestamp())
+        for invalid in ("", "01:30", "2027-02-30 01:30", "2026-12-31 23:59", "2026-12-30 20:00"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.add(schedule="once", start_at=invalid, now=now)
+        self.add(schedule="once", start_at="2027-01-01 01:30", now=now)
+        self.assertEqual(self.queue.tasks()[0]["due_at"], int(datetime(2027, 1, 1, 1, 30).timestamp()))
+
     def test_chat_requires_new_stop_for_selected_provider_and_session(self):
         chat = dict(provider="claude_code", session_id="a", status="working",
                     updated_at_ms=NOW * 1000, label="Claude · demo")
