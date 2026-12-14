@@ -22,6 +22,11 @@ LOCAL_START_FORMAT = "%Y-%m-%d %H:%M"
 def _once_due(start_at: str, now: int) -> int:
     if start_at == "+2h":
         return now + 7200
+    delay = re.fullmatch(r"\+(\d{1,6})m", start_at) if isinstance(start_at, str) else None
+    if delay:
+        if not int(delay.group(1)):
+            raise ValueError("Choose a start time in the future.")
+        return now + int(delay.group(1)) * 60
     try:
         local = datetime.strptime(start_at, LOCAL_START_FORMAT)
         due = int(local.timestamp())
