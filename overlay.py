@@ -367,10 +367,12 @@ class UsageOverlayApp:
         if not self._collapsed:
             self.body_frame.pack(fill="x")
 
-        self._build_daily_tank_card(self.body_frame)
+        self.main_col = tk.Frame(self.body_frame, bg=BG_MAIN)
+        self.main_col.pack(side="left", fill="x", anchor="n")
+        self._build_daily_tank_card(self.main_col)
 
         # Cards container
-        self.cards_frame = tk.Frame(self.body_frame, bg=BG_MAIN)
+        self.cards_frame = tk.Frame(self.main_col, bg=BG_MAIN)
         self.cards_frame.pack(fill="x", padx=12, pady=(0, 3))
 
         for key, title, accent, _is_live in PROVIDER_CARDS:
@@ -393,7 +395,7 @@ class UsageOverlayApp:
         self.claude_alerts_frame = self._cards["claude_code"]["alerts_frame"]
 
         # Collapsible Usage Advisor card (toggled by ✦)
-        self.advisor_frame = ui.panel(self.body_frame)
+        self.advisor_frame = ui.panel(self.main_col)
         self._build_advisor_panel()
         if self._advisor_open:
             self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
@@ -1438,7 +1440,9 @@ class UsageOverlayApp:
                 y = bottom - h - pad_h - 12
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
             elif not self._overlay_mode:
-                self.root.geometry(f"{w}x{h}")
+                left, _t, right, _b = get_work_area()
+                x = max(left, min(self.root.winfo_x(), right - w - self._window_frame_chrome_pad()[0]))
+                self.root.geometry(f"{w}x{h}+{x}+{self.root.winfo_y()}")
             else:
                 x = self.root.winfo_x()
                 y = self.root.winfo_y()
@@ -1557,7 +1561,7 @@ class UsageOverlayApp:
             if self._collapsed:
                 self._set_collapsed(False)
             if self._settings_open:
-                self.advisor_frame.pack(fill="x", padx=12, pady=(0, 7), before=self.settings_frame)
+                self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
             else:
                 self.advisor_frame.pack(fill="x", padx=12, pady=(0, 10))
         else:
@@ -1574,7 +1578,7 @@ class UsageOverlayApp:
             if hasattr(self, "auto_dismiss_focus_var"):
                 self.auto_dismiss_focus_var.set(bool(self.cfg.get("notify_auto_dismiss_on_focus", False)))
             self.cal_hint_lbl.configure(text="")
-            self.settings_frame.pack(fill="x", padx=12, pady=(0, 10))
+            self.settings_frame.pack(side="right", anchor="n", padx=(0, 12), pady=(0, 10), before=self.main_col)
             self.btn_settings.configure(fg=ACCENT_AG_GEMINI)
         else:
             self.settings_frame.pack_forget()
