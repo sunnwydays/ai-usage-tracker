@@ -368,7 +368,7 @@ class UsageOverlayApp:
             self.body_frame.pack(fill="x")
 
         self.main_col = tk.Frame(self.body_frame, bg=BG_MAIN)
-        self.main_col.pack(side="left", fill="x", anchor="n")
+        self.main_col.pack(side="left", fill="both", expand=True, anchor="n")
         self._build_daily_tank_card(self.main_col)
 
         # Cards container
