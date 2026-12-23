@@ -220,7 +220,7 @@ def ensure_tray_icon_file(icon_path: Path = ICON_PATH) -> Path:
 
 
 def broadcast_show_overlay() -> None:
-    """Ask any already-running instance to show/toggle its overlay."""
+    """Ask any already-running instance to show its overlay (never hides it)."""
     msg_id = user32.RegisterWindowMessageW("AIUsageTrackerShowOverlay")
     if msg_id:
         user32.PostMessageW(HWND_BROADCAST, msg_id, 0, 0)
@@ -232,6 +232,7 @@ class Win32TrayIcon:
     def __init__(
         self,
         on_toggle: Callable[[], None],
+        on_show: Callable[[], None],
         on_refresh: Callable[[], None],
         on_toggle_topmost: Callable[[], None],
         on_toggle_startup: Callable[[], None],
@@ -249,6 +250,7 @@ class Win32TrayIcon:
         icon_path: Path = ICON_PATH,
     ) -> None:
         self.on_toggle = on_toggle
+        self.on_show = on_show
         self.on_refresh = on_refresh
         self.on_toggle_topmost = on_toggle_topmost
         self.on_toggle_startup = on_toggle_startup
@@ -412,7 +414,7 @@ class Win32TrayIcon:
                 self._add_tray_icon()
                 return 0
             if msg == self._show_overlay_msg and self._show_overlay_msg != 0:
-                self.on_toggle()
+                self.on_show()
                 return 0
             if msg == WM_TRAYICON:
                 event = lparam & 0xFFFF

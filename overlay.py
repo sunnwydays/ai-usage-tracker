@@ -1598,6 +1598,7 @@ class UsageOverlayApp:
     def _start_tray(self) -> None:
         self.tray = Win32TrayIcon(
             on_toggle=lambda: self.root.after(0, self.toggle_overlay),
+            on_show=lambda: self.root.after(0, self.show_overlay),
             on_refresh=lambda: self.root.after(0, self.trigger_sync),
             on_toggle_topmost=lambda: self.root.after(0, self.toggle_topmost),
             on_toggle_startup=lambda: self.root.after(0, self.toggle_startup),
