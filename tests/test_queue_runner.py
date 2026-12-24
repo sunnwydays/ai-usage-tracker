@@ -96,7 +96,7 @@ class QueueRunnerTests(unittest.TestCase):
         self.assertEqual(status, "done", result)
         self.assertEqual((self.source / "file.txt").read_text(encoding="utf-8"), "after")
         self.assertFalse((self.run_dir / "worktree").exists())
-        self.assertIn("directly in this folder", (self.run_dir / "brief.md").read_text(encoding="utf-8"))
+        self.assertEqual((self.run_dir / "brief.md").read_text(encoding="utf-8"), self.task["prompt"])
 
     def test_write_requires_git(self):
         self.task["mode"] = "write"

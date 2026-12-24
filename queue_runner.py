@@ -160,19 +160,13 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
             _copy_referenced_plans(source, cwd, task["prompt"])
 
         brief = run_dir / "brief.md"
-        rule = {
-            "review": "Review only. Do not modify the working folder.",
-            "write": "Make changes only in the assigned worktree. Leave changes for review. "
-                     "Do not commit, push, merge, or modify another checkout.",
-            "direct": "Make changes directly in this folder. Leave changes for review. "
-                      "Do not commit, push, or merge.",
+        # Write sends the prompt untouched, like typing it into a normal chat.
+        note = {
+            "review": "Review only. Do not modify the working folder.\n\n",
+            "write": f"Work only in this Git worktree, not in any other checkout: {cwd}\n\n",
+            "direct": "",
         }[mode]
-        brief.write_text(
-            f"Run this queued task from {cwd}. {rule}\n"
-            f"Keep any task notes in {run_dir} and report the outcome and checks.\n\n"
-            f"{task['prompt']}",
-            encoding="utf-8",
-        )
+        brief.write_text(note + task["prompt"], encoding="utf-8")
         final = run_dir / "final.txt"
         if worker == "codex":
             cmd = delegate.build_codex_cmd(

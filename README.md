@@ -53,7 +53,7 @@ Click **Queue** in the overlay header. Pick a project folder, worker, mode, opti
 
 **Mode.**
 - **Plan** — read-only or planning mode in the project folder.
-- **Write** — edits the project folder directly, uncommitted changes included.
+- **Write** — edits the project folder directly, uncommitted changes included. Your prompt is sent exactly as written, so the worker can commit like in a normal chat.
 - **Write in worktree** — runs in a fresh detached Git worktree at `HEAD`. A plan file named in the prompt is copied in if missing. Review the worktree path in **Run history** before merging.
 
 **Schedule.**
