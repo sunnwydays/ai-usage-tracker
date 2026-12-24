@@ -34,6 +34,11 @@ NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+
+NIIF_INFO = 0x00000001
+NIIF_ERROR = 0x00000003
+NIIF_NOSOUND = 0x00000010
 
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x00000010
@@ -310,6 +315,20 @@ class Win32TrayIcon:
         with self._tip_lock:
             nid.szTip = self._tooltip[:127]
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+
+    def notify(self, title: str, message: str, *, error: bool = False) -> bool:
+        """Show a silent Windows notification; the caller plays any sound."""
+        if not self._hwnd or not self._nid_added:
+            return False
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_INFO
+        nid.szInfoTitle = title[:63]
+        nid.szInfo = (message or title)[:255]
+        nid.dwInfoFlags = (NIIF_ERROR if error else NIIF_INFO) | NIIF_NOSOUND
+        return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
 
     def _remove_tray_icon(self) -> None:
         if not self._hwnd or not self._nid_added:

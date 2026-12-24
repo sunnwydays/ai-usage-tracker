@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from queue_service import QueueService, worker_pools
+from queue_service import QueueService, summarize_result, worker_pools
 
 
 class QueueServiceTests(unittest.TestCase):
@@ -51,6 +51,63 @@ class QueueServiceTests(unittest.TestCase):
         original, copy = self.queue.tasks()
         self.assertEqual(original["status"], "cancelled")
         self.assertEqual((copy["worker"], copy["schedule"], copy["due_at"]), ("claude", "once", 1800007200))
+
+    def drain(self):
+        events = []
+        while not self.service.events.empty():
+            events.append(self.service.events.get())
+        return events
+
+    def test_start_and_outcome_are_announced(self):
+        self.add()
+        self.add()
+        with patch("queue_service.run_task", side_effect=[("done", "Hi"), ("failed", "Exit 1")]):
+            for _ in range(2):
+                self.service.dispatch(self.pools)
+                self.wait_for_worker()
+        events = self.drain()
+        self.assertCountEqual([kind for kind, *_ in events], ["started", "done", "started", "failed"])
+        self.assertIn(("done", "Task #1 succeeded", "Hi"), events)
+        self.assertIn(("failed", "Task #2 failed", "Exit 1"), events)
+        self.assertEqual(summarize_result("failed", "Exit 1\n\nnoise\nHit limit\n\nWorker log\nx"), "Exit 1 Hit limit")
+
+    def test_blocked_task_is_announced_once_per_cause(self):
+        self.add()
+        low = {"claude": {"rem_5h": 5, "rem_7d": 60}}
+        self.service.report_blocked(low)
+        self.service.report_blocked({"claude": {"rem_5h": 4, "rem_7d": 60}})
+        (kind, _title, reason), = self.drain()
+        self.assertEqual(kind, "blocked")
+        self.assertIn("5%", reason)
+        self.service.report_blocked({"codex": {}})
+        self.assertIn("unknown", self.drain()[0][2])
+        self.service.report_blocked(self.pools)
+        self.assertEqual(self.drain(), [])
+        self.service.report_blocked({}, "disk offline")
+        self.assertIn("disk offline", self.drain()[0][2])
+
+    def test_window_defaults_to_write_and_shows_why_a_task_waits(self):
+        import tkinter as tk
+        from queue_window import QueueWindow
+
+        self.add()
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        pools = {"claude": {"rem_5h": 5, "rem_7d": 60}}
+        window = QueueWindow(root, self.queue, lambda: pools)
+        window.withdraw()
+        self.assertEqual(window.mode.get(), "Write")
+        self.assertIn("Waiting for quota", window.task_list.get(0))
+        self.assertIn("5%", window.status_line.cget("text"))
+        pools["claude"]["rem_5h"] = 80
+        window.refresh()
+        self.assertIn("Starting soon", window.task_list.get(0))
+        self.queue.claim(self.pools, int(time.time()))
+        self.queue.finish(1, "done", "Hi", int(time.time()))
+        window.refresh()
+        self.assertIn("succeeded", window.status_line.cget("text"))
+        self.assertIn("Succeeded", window.history_list.get(0))
 
     def test_codex_requires_real_limits(self):
         advice = {"codex": {}, "claude_code": {}, "antigravity_gemini": {}}

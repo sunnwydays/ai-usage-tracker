@@ -225,6 +225,7 @@ class UsageOverlayApp:
         self._queue_service = queue_service
         self._queue_window: tk.Toplevel | None = None
         self._queue_pools: dict = {}
+        self._queue_error = ""
         self._chat_sessions: list[dict] = []
         self._chat_stops = set()
         self.cfg = cfg
@@ -1024,7 +1025,19 @@ class UsageOverlayApp:
         if self._quitting:
             return
         self._poll_claude_status(initial=False)
+        if self._queue_service:
+            self._announce_queue_events()
         self._schedule_claude_status_poll()
+
+    def _announce_queue_events(self) -> None:
+        """Turn queue starts, outcomes and blocks into Windows notifications."""
+        events = self._queue_service.events
+        while not events.empty():
+            kind, title, message = events.get()
+            if self.tray:
+                self.tray.notify(title, message, error=kind in ("failed", "blocked"))
+            if kind != "started" and self.cfg.get("notify_sound", True):
+                play_notification_sound("done" if kind == "done" else "needs_input")
 
     def _poll_claude_status(self, initial: bool = False) -> None:
         now_ts = time.time()
@@ -1331,6 +1344,7 @@ class UsageOverlayApp:
             self._queue_window = QueueWindow(
                 self.root, self._queue_service.queue, lambda: {} if self._last_errors else self._queue_pools,
                 on_change=self.trigger_sync, get_sessions=lambda: self._chat_sessions,
+                get_error=lambda: self._last_errors[0] if self._last_errors else self._queue_error,
             )
         self._queue_window.deiconify()
         self._queue_window.lift()
@@ -1372,8 +1386,19 @@ class UsageOverlayApp:
         self._last_synced_at = res.get("synced_at", int(time.time()))
         self._last_errors = res.get("errors") or []
         self.refresh_view()
-        if self._can_dispatch and not self._last_errors:
-            self._queue_service.dispatch(self._queue_pools)
+        if not self._queue_service:
+            return
+        try:
+            if self._can_dispatch and not self._last_errors:
+                self._queue_service.dispatch(self._queue_pools)
+            self._queue_service.report_blocked(
+                self._queue_pools, self._last_errors[0] if self._last_errors else "")
+            self._queue_error = ""
+        except Exception as exc:  # pythonw has no console, so an uncaught error would vanish.
+            error = f"{type(exc).__name__}: {exc}"
+            if error != self._queue_error:
+                self._queue_service.events.put(("failed", "The task queue hit an error", error))
+            self._queue_error = error
 
     def _schedule_auto_sync(self) -> None:
         if self._quitting:

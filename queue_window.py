@@ -12,7 +12,8 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from delegate import worker_efforts, worker_models
-from task_queue import LOCAL_START_FORMAT, select_worker
+from queue_service import summarize_result
+from task_queue import BLOCKED, LOCAL_START_FORMAT, waiting_reason
 import ui_theme as ui
 from ui_theme import ACTIVE, BG, FIELD, FONT, TEXT
 
@@ -35,6 +36,19 @@ SCHEDULE_NAMES = {
 }
 ACTIVE_STATUSES = {"waiting", "queued", "running"}
 DEFAULT = "Default"
+STATUS_NAMES = {"done": "Succeeded"}
+STATUS_COLORS = {"done": ui.GREEN, "failed": ui.RED, "interrupted": ui.RED}
+# Short list-row labels for the kinds returned by waiting_reason.
+WAIT_LABELS = {
+    "running": "Running", "chat": "Waiting for chat", "paused": "Paused", "after": "Waiting for task",
+    "time": "Scheduled", "turn": "Next up", "sync": "Blocked: usage error", "refresh": "Checking usage",
+    "reset": "Waiting for reset", "quota": "Waiting for quota", "unknown": "Blocked: quota unknown",
+    "ready": "Starting soon",
+}
+
+
+def _status_name(status: str) -> str:
+    return STATUS_NAMES.get(status, status.capitalize())
 
 
 def _parse_minutes(text: str) -> int:
@@ -67,13 +81,16 @@ def _local_time(timestamp: int | None) -> str:
 
 
 class QueueWindow(tk.Toplevel):
-    def __init__(self, parent, queue, get_pools, *, on_change=None, get_sessions=lambda: []):
+    def __init__(self, parent, queue, get_pools, *, on_change=None, get_sessions=lambda: [],
+                 get_error=lambda: ""):
         super().__init__(parent, background=BG)
         self.title("AI Usage Tracker · Task queue")
         self.queue = queue
         self.get_pools = get_pools
         self.on_change = on_change
         self.get_sessions = get_sessions
+        self.get_error = get_error
+        self.error = ""
         self.chats = {}
         self.chat_choice = tk.StringVar(self, "Select a running chat")
         self.scale = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
@@ -85,7 +102,7 @@ class QueueWindow(tk.Toplevel):
 
         self.cwd = tk.StringVar(self)
         self.worker = tk.StringVar(self, "Codex")
-        self.mode = tk.StringVar(self, "Plan")
+        self.mode = tk.StringVar(self, "Write")
         self.model = tk.StringVar(self, DEFAULT)
         self.effort = tk.StringVar(self, DEFAULT)
         self.schedule = tk.StringVar(self, "When quota allows")
@@ -152,7 +169,10 @@ class QueueWindow(tk.Toplevel):
         self._label(header, "Task queue", color=TEXT, size=18, bold=True).grid(row=0, column=0, sticky="w")
         self.pause_button = self._button(header, "Pause queue", self._toggle_pause)
         self.pause_button.grid(row=0, column=1, padx=(0, self._px(6)))
-        self._button(header, "Refresh", self.refresh).grid(row=0, column=2)
+        self._button(header, "Refresh", self._refresh_now).grid(row=0, column=2)
+        self.status_line = self._label(header, "", size=10)
+        self.status_line.configure(wraplength=600, justify="left")
+        self.status_line.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(self._px(4), 0))
 
     def _build_composer(self):
         card = self._card(1)
@@ -235,7 +255,7 @@ class QueueWindow(tk.Toplevel):
                 height=4, exportselection=False, font=(FONT, 9),
             )
             items.grid(row=0, column=0, sticky="nsew", padx=(self._px(8), 0), pady=self._px(6))
-            scrollbar = ctk.CTkScrollbar(box, command=items.yview, width=12, fg_color=FIELD,
+            scrollbar = ctk.CTkScrollbar(box, command=items.yview, width=12, height=1, fg_color=FIELD,
                                          button_color=ACTIVE, button_hover_color=ui.MUTED)
             scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 3), pady=self._px(6))
             items.configure(yscrollcommand=scrollbar.set)
@@ -395,6 +415,11 @@ class QueueWindow(tk.Toplevel):
                 self._select_list(self.task_list)
                 break
 
+    def _refresh_now(self):
+        if self.on_change:
+            self.on_change()
+        self.refresh()
+
     def _toggle_pause(self):
         self.queue.set_paused(not self.paused)
         if self.paused and self.on_change:
@@ -465,35 +490,46 @@ class QueueWindow(tk.Toplevel):
         return self.all_tasks.get(run["task_id"]) if run else None
 
     def _waiting_reason(self, task):
-        if task["status"] == "waiting":
-            return "Waiting for the selected chat to finish"
-        if task["status"] != "queued":
-            return ""
+        if task.get("cancel_requested"):
+            return "cancel", "Cancellation requested"
+        return waiting_reason(
+            task, self.pools, self.settings,
+            succeeded={run["task_id"] for run in self.history if run["status"] == "done"},
+            running=next((t["id"] for t in self.tasks if t["status"] == "running"), None),
+            now=int(time.time()), error=self.error,
+        )
+
+    def _task_row(self, task):
+        kind, _reason = self._waiting_reason(task)
+        label = WAIT_LABELS.get(kind, "Cancelling")
+        if kind == "time":
+            label = f'Starts {_local_time(task["due_at"])}'
+        return f'#{task["id"]}  {task["worker"].capitalize()}  ·  {label}  ·  {" ".join(task["prompt"].split())}'
+
+    def _queue_status(self):
+        """The single most useful thing to know right now, as (text, color)."""
+        reasons = [(task, *self._waiting_reason(task)) for task in self.tasks]
+        for task, kind, _reason in reasons:
+            if task["status"] == "running":
+                verb = "Cancelling" if kind == "cancel" else "Running"
+                return f'{verb} task #{task["id"]} with {task["worker"].capitalize()}…', ui.GREEN
+        if self.error:
+            return f"Queue error: {self.error}", ui.RED
         if self.paused:
-            return "Queue paused"
-        if not self.pools:
-            return "Waiting for a successful usage refresh"
-        pool = self.pools.get(task["worker"], {})
-        if task["schedule"] in {"reset", "every_reset"} and task["due_at"] is None:
-            return "Waiting for the 5h reset time"
-        if task["after_id"] and not any(
-            run["task_id"] == task["after_id"] and run["status"] == "done" for run in self.history
-        ):
-            return "Waiting for the predecessor to succeed"
-        if task["due_at"] and task["due_at"] > time.time():
-            return "Waiting for the scheduled time"
-        if task["worker"] == "auto":
-            choice = select_worker("auto", self.pools, *self.saved_reserves, int(time.time()))
-            if choice:
-                return f"Auto currently favors {choice.capitalize()}"
-            return "Waiting for an installed worker with quota above both reserves"
-        five, weekly = pool.get("rem_5h"), pool.get("rem_7d")
-        if five is None or weekly is None:
-            return "Waiting for quota data"
-        five_reserve, weekly_reserve = self.saved_reserves
-        if five <= five_reserve or weekly <= weekly_reserve:
-            return "Quota must rise above each reserve"
-        return "Ready when the queue next checks quota"
+            return "Queue paused. Nothing will start until you resume it.", ui.WARN
+        for task, kind, reason in reasons:
+            if kind in BLOCKED:
+                return f'Task #{task["id"]} can\'t start: {reason}', ui.WARN
+        for task, kind, reason in reasons:
+            if kind == "ready":
+                return f'Task #{task["id"]}: {reason}', ui.GREEN
+        if self.history:
+            run = self.history[0]
+            text = f'Task #{run["task_id"]} {_status_name(run["status"]).lower()} {_local_time(run["finished_at"])}'
+            if run["status"] != "cancelled":
+                text += f': {summarize_result(run["status"], run["result"])}'
+            return text, STATUS_COLORS.get(run["status"], ui.MUTED)
+        return "No tasks have run yet.", ui.MUTED
 
     def _task_details(self, task, *, live):
         schedule = SCHEDULE_NAMES[task["schedule"]]
@@ -507,9 +543,7 @@ class QueueWindow(tk.Toplevel):
         if task.get("due_at"):
             timing += f' · Due {_local_time(task["due_at"])}'
         if live:
-            reason = "Cancellation requested" if task.get("cancel_requested") else self._waiting_reason(task)
-            if reason:
-                timing += f"\n{reason}"
+            timing += f"\n{self._waiting_reason(task)[1]}"
         model = "".join(f" · {task[key]}" for key in ("model", "effort") if task.get(key))
         mode = next(label for label, value in MODES.items() if value == task["mode"])
         return (
@@ -530,12 +564,12 @@ class QueueWindow(tk.Toplevel):
         )
         title = "Task details"
         if task:
-            title = f'Task #{task["id"]} · {task["status"].capitalize()}'
+            title = f'Task #{task["id"]} · {_status_name(task["status"])}'
             result = self._task_details(task, live=True)
             if task.get("result"):
                 result += f'\n\n{task["result"]}'
         elif run:
-            title = f'Task #{run["task_id"]} · {run["status"].capitalize()} · {_local_time(run["finished_at"])}'
+            title = f'Task #{run["task_id"]} · {_status_name(run["status"])} · {_local_time(run["finished_at"])}'
             result = self._task_details(owner, live=False) if owner else ""
             result += ("\n\n" if result else "") + (run.get("result") or "No output recorded.")
         else:
@@ -547,16 +581,17 @@ class QueueWindow(tk.Toplevel):
             self.result.insert("1.0", result)
             self.result.configure(state="disabled")
 
-    def _update_list(self, widget, old, new, key, format_row):
-        old_rows = [format_row(record) for record in old]
+    def _update_list(self, widget, old, new, key, format_row, color=lambda _record: TEXT):
         new_rows = [format_row(record) for record in new]
-        if new_rows == old_rows:
+        if new_rows == list(widget.get(0, "end")):
             return
         selected = self._selected_record(widget, old)
         scroll = widget.yview()[0]
         widget.delete(0, "end")
         if new_rows:
             widget.insert("end", *new_rows)
+            for index, record in enumerate(new):
+                widget.itemconfigure(index, foreground=color(record), selectforeground=color(record))
         if selected:
             for index, record in enumerate(new):
                 if key(record) == key(selected):
@@ -571,7 +606,7 @@ class QueueWindow(tk.Toplevel):
     def refresh(self):
         if SCHEDULES[self.schedule.get()] == "chat":
             self._refresh_chats()
-        settings = self.queue.settings()
+        settings = self.settings = self.queue.settings()
         self.paused = settings["paused"]
         self.pause_button.configure(text="Resume queue" if self.paused else "Pause queue")
         reserves = settings["five"], settings["weekly"]
@@ -580,6 +615,7 @@ class QueueWindow(tk.Toplevel):
             self.weekly.set(f"{reserves[1]:g}")
             self.saved_reserves = reserves
         self.pools = self.get_pools()
+        self.error = self.get_error()
         for worker, (name, label) in self.quota_labels.items():
             pool = self.pools.get(worker, {})
             five, weekly = pool.get("rem_5h"), pool.get("rem_7d")
@@ -591,19 +627,21 @@ class QueueWindow(tk.Toplevel):
         self.all_tasks = {task["id"]: task for task in all_tasks}
         tasks = [task for task in all_tasks if task["status"] in ACTIVE_STATUSES]
         history = self.queue.history()
+        old_tasks, old_history = self.tasks, self.history
+        self.tasks, self.history = tasks, history  # Rows describe the new state.
         self._update_list(
-            self.task_list, self.tasks, tasks, lambda task: task["id"],
-            lambda task: f'#{task["id"]}  {task["worker"].capitalize()}  ·  {task["status"].capitalize()}'
-                         f'  ·  {" ".join(task["prompt"].split())}',
+            self.task_list, old_tasks, tasks, lambda task: task["id"], self._task_row,
+            lambda task: ui.WARN if self._waiting_reason(task)[0] in BLOCKED else TEXT,
         )
         self._update_list(
-            self.history_list, self.history, history,
+            self.history_list, old_history, history,
             lambda run: (run["task_id"], run["finished_at"], run["status"]),
-            lambda run: f'#{run["task_id"]}  {run["status"].capitalize()}  ·  {_local_time(run["finished_at"])}'
+            lambda run: f'#{run["task_id"]}  {_status_name(run["status"])}  ·  {_local_time(run["finished_at"])}'
                         f'  ·  {self._prompt_line(run["task_id"])}',
+            lambda run: STATUS_COLORS.get(run["status"], TEXT),
         )
-        self.tasks = tasks
-        self.history = history
+        text, color = self._queue_status()
+        self.status_line.configure(text=text, text_color=color)
         self._show_result()
 
     def _poll(self):

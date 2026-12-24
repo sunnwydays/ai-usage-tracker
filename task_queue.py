@@ -56,6 +56,49 @@ def select_worker(worker: str, pools: dict, five: int, weekly: int, now: int) ->
     return compute_advice(eligible, now, preferred="claude")["top_worker"]
 
 
+# Reasons a due task is stuck, as opposed to simply not due yet.
+BLOCKED = {"sync", "unknown", "quota"}
+
+
+def waiting_reason(
+    task: dict, pools: dict, settings: dict, *, succeeded: set[int], running: int | None,
+    now: int, error: str = "",
+) -> tuple[str, str]:
+    """Explain why an unfinished task has not started, as (kind, message)."""
+    if task["status"] == "running":
+        return "running", "Running now"
+    if task["status"] == "waiting":
+        return "chat", "Waiting for the selected chat to finish"
+    if settings["paused"]:
+        return "paused", "The queue is paused. Click Resume queue to let it start."
+    if task["after_id"] and task["after_id"] not in succeeded:
+        return "after", f"Waiting for task #{task['after_id']} to succeed"
+    if task["due_at"] and task["due_at"] > now:
+        return "time", "Waiting for the scheduled time"
+    if running is not None:
+        return "turn", f"Waiting for task #{running} to finish"
+    if error:
+        return "sync", f"Can't read usage, so nothing can start: {error}"
+    if not pools:
+        return "refresh", "Waiting for the first usage refresh"
+    if task["schedule"] in RESET_SCHEDULES and task["due_at"] is None:
+        return "reset", "Waiting to learn the next 5h reset time"
+    five, weekly = settings["five"], settings["weekly"]
+    if task["worker"] == "auto":
+        choice = select_worker("auto", pools, five, weekly, now)
+        if choice:
+            return "ready", f"Starting within 30 seconds, probably with {choice.capitalize()}"
+        return "quota", "No installed worker has quota above both reserves"
+    name = task["worker"].capitalize()
+    pool = pools.get(task["worker"], {})
+    if pool.get("rem_5h") is None or pool.get("rem_7d") is None:
+        return "unknown", f"{name} quota is unknown. Send {name} any message, then click Refresh."
+    for label, left, reserve in (("5h", pool["rem_5h"], five), ("7d", pool["rem_7d"], weekly)):
+        if left <= reserve:
+            return "quota", f"{name} has {left:.0f}% of its {label} quota left and needs more than {reserve}%"
+    return "ready", "Starting within 30 seconds"
+
+
 def _daily_due(daily_time: str, now: int, *, previous: int | None = None) -> int:
     hour, minute = map(int, daily_time.split(":"))
     today = datetime.fromtimestamp(now)
@@ -336,7 +379,7 @@ class TaskQueue:
             ).fetchone()
             return bool(task and (task["cancel_requested"] or task["status"] == "cancelled"))
 
-    def recover(self, now: int | None = None) -> None:
+    def recover(self, now: int | None = None) -> int | None:
         """Resolve an abandoned claim after gaining exclusive ownership of the worker."""
         if now is None:
             now = int(time.time())
@@ -344,6 +387,7 @@ class TaskQueue:
             task = con.execute("SELECT * FROM tasks WHERE status = 'running'").fetchone()
             if task:
                 self._complete(con, task, "interrupted", "Tracker stopped during execution", now)
+            return task["id"] if task else None
 
     def tasks(self) -> list[dict]:
         with self._connect() as con:

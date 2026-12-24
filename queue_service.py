@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
+from queue import SimpleQueue
 import threading
 import time
 from uuid import uuid4
 
 from queue_runner import run_task, worker_binary
-from task_queue import TaskQueue
+from task_queue import BLOCKED, TaskQueue, waiting_reason
 
 
 def worker_pools(advice: dict, codex_limits: dict | None) -> dict:
@@ -22,12 +24,28 @@ def worker_pools(advice: dict, codex_limits: dict | None) -> dict:
     return {name: dict(pool, installed=bool(worker_binary(name))) for name, pool in pools.items()}
 
 
+def summarize_result(status: str, result: str) -> str:
+    """One short line for a notification, without the log and worktree paths."""
+    body = re.split(r"\n\n(?:Worktree|Worker log|Final response)\n", result, maxsplit=1)[0]
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if status != "done" and len(lines) > 2:
+        lines = [lines[0], lines[-1]]  # Workers print the actual error last.
+    text = " ".join(lines) or "No output recorded."
+    return text if len(text) <= 200 else text[:199] + "…"
+
+
 class QueueService:
     def __init__(self, root: Path):
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self.queue = TaskQueue(root / "queue.db")
-        self.queue.recover()
+        # (kind, title, message) for the overlay; kind is started, done, failed or blocked.
+        self.events: SimpleQueue[tuple[str, str, str]] = SimpleQueue()
+        self._blocked: dict[int, str] = {}
+        interrupted = self.queue.recover()
+        if interrupted is not None:
+            self.events.put(("failed", f"Task #{interrupted} was interrupted",
+                             "The tracker closed while it was running."))
         self._stop = threading.Event()
         self._worker: threading.Thread | None = None
 
@@ -53,6 +71,8 @@ class QueueService:
                 target=self._execute, args=(task,), name="QueueWorker", daemon=False
             )
             self._worker.start()
+            self.events.put(("started", f"Task #{task['id']} started",
+                             f"{task['worker'].capitalize()}: {' '.join(task['prompt'].split())[:150]}"))
 
     def _execute(self, task: dict) -> None:
         task_id = task["id"]
@@ -66,6 +86,27 @@ class QueueService:
         except Exception as exc:
             status, result = "failed", f"{type(exc).__name__}: {exc}"
         self.queue.finish(task_id, status, result, int(time.time()))
+        if status in ("done", "failed"):
+            outcome = "succeeded" if status == "done" else "failed"
+            self.events.put((status, f"Task #{task_id} {outcome}", summarize_result(status, result)))
+
+    def report_blocked(self, pools: dict, error: str = "") -> None:
+        """Announce each due task that cannot start, once per cause."""
+        tasks = self.queue.tasks()
+        settings = self.queue.settings()
+        succeeded = {run["task_id"] for run in self.queue.history() if run["status"] == "done"}
+        running = next((t["id"] for t in tasks if t["status"] == "running"), None)
+        blocked = {}
+        for task in tasks:
+            if task["status"] != "queued":
+                continue
+            kind, reason = waiting_reason(task, pools, settings, succeeded=succeeded, running=running,
+                                          now=int(time.time()), error=error)
+            if kind in BLOCKED:
+                blocked[task["id"]] = kind
+                if self._blocked.get(task["id"]) != kind:
+                    self.events.put(("blocked", f"Task #{task['id']} can't start yet", reason))
+        self._blocked = blocked
 
     def shutdown(self) -> None:
         # The non-daemon worker finishes recording cancellation before Python exits.
@@ -96,3 +137,4 @@ class QueueService:
                 self.queue.add(**options, prompt=prompt.strip(), pools=pools, now=now)
             except (ValueError, TypeError, OSError) as exc:
                 archive.with_suffix(".error.txt").write_text(str(exc), encoding="utf-8")
+                self.events.put(("failed", f"Couldn't queue {source.name}", str(exc)[:200]))
