@@ -371,7 +371,8 @@ class QueueWindow(tk.Toplevel):
 
     def _add_task(self):
         schedule = SCHEDULES[self.schedule.get()]
-        cwd = Path(self.cwd.get().strip())
+        # Explorer's "Copy as path" wraps the path in quotes.
+        cwd = Path(self.cwd.get().strip().strip('"'))
         if not cwd.is_absolute() or not cwd.is_dir():
             messagebox.showerror("Unable to queue task", "Choose an existing project folder.", parent=self)
             return
