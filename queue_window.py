@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
+from delegate import worker_efforts, worker_models
 from task_queue import LOCAL_START_FORMAT, select_worker
 import ui_theme as ui
 from ui_theme import ACTIVE, BG, FIELD, FONT, TEXT
@@ -33,6 +34,7 @@ SCHEDULE_NAMES = {
     "chat": "After chat finishes",
 }
 ACTIVE_STATUSES = {"waiting", "queued", "running"}
+DEFAULT = "Default"
 
 
 def _parse_minutes(text: str) -> int:
@@ -84,7 +86,8 @@ class QueueWindow(tk.Toplevel):
         self.cwd = tk.StringVar(self)
         self.worker = tk.StringVar(self, "Codex")
         self.mode = tk.StringVar(self, "Plan")
-        self.model = tk.StringVar(self)
+        self.model = tk.StringVar(self, DEFAULT)
+        self.effort = tk.StringVar(self, DEFAULT)
         self.schedule = tk.StringVar(self, "When quota allows")
         self.start_at = tk.StringVar(self)
         self.delay = tk.StringVar(self, "2h")
@@ -105,6 +108,7 @@ class QueueWindow(tk.Toplevel):
         self._build_activity()
         self._update_schedule()
         self._update_mode()
+        self._update_worker(self.worker.get())
         self.refresh()
         self.refresh_job = self.after(3000, self._poll)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
@@ -162,14 +166,16 @@ class QueueWindow(tk.Toplevel):
         options = self._frame(card)
         options.grid(row=2, column=0, columnspan=3, sticky="ew", pady=gap)
         options.columnconfigure(2, weight=1)
-        for column, label in enumerate(("Worker", "Mode", "Model (optional)", "Schedule")):
+        for column, label in enumerate(("Worker", "Mode", "Model", "Effort", "Schedule")):
             self._label(options, label).grid(row=0, column=column, sticky="w")
-        self._choice(options, self.worker, ["Auto", *WORKERS], self._update_worker, 7).grid(
+        self._choice(options, self.worker, ["Auto", *WORKERS], self._update_worker, 6).grid(
             row=1, column=0, padx=(0, gap), sticky="w")
-        self._choice(options, self.mode, MODES, self._update_mode, 13).grid(row=1, column=1, padx=(0, gap), sticky="w")
-        self.model_entry = self._entry(options, self.model, 11)
-        self.model_entry.grid(row=1, column=2, padx=(0, gap), sticky="ew")
-        self._choice(options, self.schedule, SCHEDULES, self._update_schedule, 19).grid(row=1, column=3, sticky="e")
+        self._choice(options, self.mode, MODES, self._update_mode, 12).grid(row=1, column=1, padx=(0, gap), sticky="w")
+        self.model_choice = self._choice(options, self.model, [DEFAULT], self._update_model, 11)
+        self.model_choice.grid(row=1, column=2, padx=(0, gap), sticky="ew")
+        self.effort_choice = self._choice(options, self.effort, [DEFAULT], None, 6)
+        self.effort_choice.grid(row=1, column=3, padx=(0, gap), sticky="w")
+        self._choice(options, self.schedule, SCHEDULES, self._update_schedule, 16).grid(row=1, column=4, sticky="e")
         self.schedule_extra = self._frame(card)
         self.schedule_extra.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(0, gap))
         self.extra_label = self._label(self.schedule_extra, "")
@@ -319,9 +325,22 @@ class QueueWindow(tk.Toplevel):
         self.chats = chats
 
     def _update_worker(self, worker):
-        self.model_entry.configure(state="disabled" if worker == "Auto" else "normal")
-        if worker == "Auto":
-            self.model.set("")
+        key = WORKERS.get(worker)
+        self.model_choice.configure(
+            values=[DEFAULT, *worker_models(key)], state="normal" if key else "disabled")
+        self.model.set(DEFAULT)
+        self.effort.set(DEFAULT)
+        self._update_model()
+
+    def _update_model(self, _value=None):
+        key = WORKERS.get(self.worker.get())
+        efforts = worker_efforts(key, self.model.get())
+        self.effort_choice.configure(values=[DEFAULT, *efforts], state="normal" if key else "disabled")
+        if self.effort.get() not in efforts:
+            self.effort.set(DEFAULT)
+
+    def _chosen(self, variable):
+        return "" if variable.get() == DEFAULT else variable.get()
 
     def _update_mode(self, _value=None):
         self.mode_hint.configure(text={
@@ -355,7 +374,7 @@ class QueueWindow(tk.Toplevel):
             task_id = self.queue.add(
                 cwd=str(cwd), prompt=self.prompt.get("1.0", "end-1c").strip(),
                 worker=self.worker.get().lower(), mode=MODES[self.mode.get()],
-                model=self.model.get().strip(), schedule=schedule, after_id=after_id,
+                model=self._chosen(self.model), effort=self._chosen(self.effort), schedule=schedule, after_id=after_id,
                 chat=self.chats.get(self.chat_choice.get()) if schedule == "chat" else None,
                 start_at=start_at, pools=self.get_pools(), now=now,
             )
@@ -404,7 +423,9 @@ class QueueWindow(tk.Toplevel):
         self.cwd.set(task["cwd"])
         self.worker.set(task["worker"].capitalize())
         self._update_worker(self.worker.get())
-        self.model.set(task["model"])
+        self.model.set(task["model"] or DEFAULT)
+        self._update_model()
+        self.effort.set(task["effort"] or DEFAULT)
         self.mode.set(next(label for label, value in MODES.items() if value == task["mode"]))
         self._update_mode()
         self.prompt.delete("1.0", "end")
@@ -489,7 +510,7 @@ class QueueWindow(tk.Toplevel):
             reason = "Cancellation requested" if task.get("cancel_requested") else self._waiting_reason(task)
             if reason:
                 timing += f"\n{reason}"
-        model = f' · {task["model"]}' if task.get("model") else ""
+        model = "".join(f" · {task[key]}" for key in ("model", "effort") if task.get(key))
         mode = next(label for label, value in MODES.items() if value == task["mode"])
         return (
             f'{task["worker"].capitalize()} · {mode}{model}\n'

@@ -145,7 +145,8 @@ def run_task(task: dict, run_dir: Path, cancelled: Callable[[], bool]) -> tuple[
         binary = worker_binary(worker)
         if not binary:
             return "failed", f"Native worker executable not found for {worker}."
-        model, effort = delegate.resolve_worker_model_and_effort(worker, model=task.get("model"))
+        model, effort = delegate.resolve_worker_model_and_effort(
+            worker, model=task.get("model"), effort=task.get("effort"))
         run_dir.mkdir(parents=True, exist_ok=True)
         if root is not None:
             target = run_dir / "worktree"

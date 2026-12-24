@@ -11,6 +11,7 @@ import time
 from typing import Any, Iterator
 
 from advisor import compute_advice
+from delegate import VALID_EFFORTS
 
 
 RESET_SCHEDULES = {"reset", "every_reset"}
@@ -116,6 +117,8 @@ class TaskQueue:
                 INSERT OR IGNORE INTO queue_settings (id) VALUES (1);
                 """
             )
+            if "effort" not in {row["name"] for row in con.execute("PRAGMA table_info(tasks)")}:
+                con.execute("ALTER TABLE tasks ADD COLUMN effort TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -171,7 +174,7 @@ class TaskQueue:
 
     def add(
         self, *, cwd: str, prompt: str, worker: str, mode: str, schedule: str,
-        model: str = "", after_id: int | None = None, daily_time: str = "",
+        model: str = "", effort: str = "", after_id: int | None = None, daily_time: str = "",
         chat: dict | None = None, start_at: str = "",
         pools: dict, now: int,
     ) -> int:
@@ -187,6 +190,8 @@ class TaskQueue:
             raise ValueError("Model and daily time must be text")
         if worker == "auto" and model:
             raise ValueError("Choose a specific worker to override its model")
+        if effort and (worker == "auto" or effort not in VALID_EFFORTS):
+            raise ValueError("Choose a specific worker and a valid effort")
 
         due_at = None
         if schedule == "chat" and not (
@@ -216,9 +221,9 @@ class TaskQueue:
                 after_id = None
             cursor = con.execute(
                 """INSERT INTO tasks (cwd, prompt, worker, mode, model, schedule, due_at,
-                                      after_id, daily_time, reset_after)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (cwd, prompt, worker, mode, model, schedule, due_at, after_id, daily_time, now),
+                                      after_id, daily_time, reset_after, effort)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (cwd, prompt, worker, mode, model, schedule, due_at, after_id, daily_time, now, effort),
             )
             task_id = int(cursor.lastrowid)
             if schedule == "chat":
@@ -345,7 +350,7 @@ class TaskQueue:
             return [
                 dict(row) for row in con.execute(
                     """SELECT id, cwd, prompt, worker, mode, model, schedule, status, due_at,
-                              after_id, daily_time, result, cancel_requested, label AS chat_label
+                              after_id, daily_time, result, cancel_requested, effort, label AS chat_label
                        FROM tasks LEFT JOIN chat_waits ON task_id = id ORDER BY id"""
                 )
             ]

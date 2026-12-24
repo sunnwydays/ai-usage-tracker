@@ -29,6 +29,16 @@ class TestTaskQueue(unittest.TestCase):
                       mode="review", schedule="available", pools=pools(), now=NOW)
         return self.queue.add(**(fields | kwargs))
 
+    def test_effort_is_stored_and_old_databases_gain_the_column(self):
+        with self.queue._connect(write=True) as con:
+            con.execute("ALTER TABLE tasks DROP COLUMN effort")
+        self.queue = TaskQueue(self.path)
+        self.add(effort="xhigh")
+        self.assertEqual(self.queue.tasks()[0]["effort"], "xhigh")
+        for fields in (dict(effort="huge"), dict(worker="auto", effort="high")):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.add(**fields)
+
     def test_once_waits_across_restart_and_runs_only_once(self):
         task_id = self.add(schedule="once", start_at="+2h")
         due = NOW + 7200

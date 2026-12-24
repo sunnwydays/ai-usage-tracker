@@ -23,7 +23,7 @@ from config import DB_PATH, DEFAULT_LIMITS, get_plans_root, load_config
 from db import UsageDB
 from parsers import sync_all
 
-VALID_EFFORTS = ("low", "medium", "high")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_TIERS = ("standard", "deep")
 WORKERS = ("codex", "gemini", "claude")
 MAX_STEER_CONTINUATIONS = 5
@@ -318,6 +318,32 @@ def ensure_project_plans(project_name: str, plans_root: Path | None = None) -> d
     }
 
 
+CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna")
+CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
+GEMINI_MODELS = tuple(f"gemini-{name}-medium" for name in ("4-hydrogen", "4-neon", "4-carbon", "helium"))
+
+
+def worker_models(worker: str) -> list[str]:
+    """Model IDs to offer for a worker; Codex's own cache wins over the built-in list."""
+    if worker != "codex":
+        return list({"claude": CLAUDE_MODELS, "gemini": GEMINI_MODELS}.get(worker, ()))
+    cache = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "models_cache.json"
+    try:
+        models = json.loads(cache.read_text(encoding="utf-8"))["models"]
+        listed = [m["slug"] for m in models if m.get("visibility") == "list"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        listed = []
+    return listed or list(CODEX_MODELS)
+
+
+def worker_efforts(worker: str, model: str = "") -> list[str]:
+    """Reasoning efforts to offer for a worker and model."""
+    if worker != "gemini":
+        return list(VALID_EFFORTS) if worker in ("codex", "claude") else []
+    top = 3 if "carbon" in model else 4
+    return list(VALID_EFFORTS[:top])
+
+
 def resolve_worker_model_and_effort(
     worker: str,
     tier: str = "standard",
@@ -347,7 +373,7 @@ def resolve_worker_model_and_effort(
 
     # Align Antigravity model suffix (-low/-medium/-high) when effort is explicitly selected
     if worker == "gemini" and effort:
-        resolved_model = re.sub(r"-(low|medium|high)$", f"-{resolved_effort}", resolved_model)
+        resolved_model = re.sub(r"-(low|medium|high|xhigh)$", f"-{resolved_effort}", resolved_model)
 
     return resolved_model, resolved_effort
 
@@ -1307,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         help="auto selects Codex or Gemini for offloading from Claude",
     )
     p_run.add_argument("--tier", choices=list(VALID_TIERS), default="standard", help="Model tier: standard or deep")
-    p_run.add_argument("--effort", choices=list(VALID_EFFORTS), default=None, help="Reasoning effort override (low|medium|high)")
+    p_run.add_argument("--effort", choices=list(VALID_EFFORTS), default=None, help="Reasoning effort override")
     p_run.add_argument("--model", default=None, help="Optional explicit model override")
     p_run.add_argument("--plan", default=None, help="Optional plan file path")
     p_run.add_argument("--project", default=None, help="Project name under AI_PLANS_ROOT (defaults to cwd folder name)")

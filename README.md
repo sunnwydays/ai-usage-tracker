@@ -47,7 +47,7 @@ Built on Python 3.12 (`tkinter`, `sqlite3`, `ctypes`), `Pillow` and `customtkint
 
 ## Task queue
 
-Click **Queue** in the overlay header. Pick a project folder, worker, mode, optional model and schedule, write or load a prompt, then **Queue task**.
+Click **Queue** in the overlay header. Pick a project folder, worker, mode, optional model and effort, and schedule, write or load a prompt, then **Queue task**.
 
 **Worker.** Codex, Claude, Gemini, or **Auto**, which picks an installed worker at launch from remaining quota, weekly pace and upcoming resets. Auto uses each worker's standard model from `.env`.
 
@@ -81,7 +81,7 @@ Drop a UTF-8 `.md` file into `%USERPROFILE%\.ai-usage-tracker\inbox`. The first 
 Review the latest changes and list missing tests in priority order.
 ```
 
-- `worker`: `auto`, `codex`, `claude` or `gemini`. `model` needs a specific worker.
+- `worker`: `auto`, `codex`, `claude` or `gemini`. `model` and `effort` need a specific worker.
 - `mode`: `review` (default, = Plan), `direct` (= Write) or `write` (= worktree).
 - `schedule`: `reset` (default), `available`, `once` with `start_at` (`"+2h"`, `"+90m"` or `"YYYY-MM-DD HH:MM"`), `after` with `after_id`, plus inbox-only `every_reset` and `daily` with `daily_time` (`"02:30"`).
 
@@ -92,7 +92,7 @@ Imported files move to `imported` (invalid ones get a `.error.txt`). Queue data,
 A skill plus a CLI costs almost no idle tokens, unlike an MCP server whose tool schemas load every turn.
 
 - **Tiers:** `--tier standard` (default; `DELEGATE_CODEX_MODEL`, `DELEGATE_GEMINI_MODEL`) or `--tier deep` (`DELEGATE_*_DEEP_MODEL`) for hard problems.
-- **Effort:** `--effort low|medium|high`, default `medium`.
+- **Effort:** `--effort low|medium|high|xhigh|max`, default `medium`.
 - **Prompt:** each run wraps the task in instructions to read `HANDOFF.md`, keep edits minimal, run checks, update the handoff, and keep output short.
 - **Steering:** background runs register in the Steer Inbox (`%USERPROFILE%\.claude\steer-inbox\`), so `steer-inbox.mjs` can steer, brake, queue or send images to them.
 

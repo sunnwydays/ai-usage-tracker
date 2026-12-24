@@ -85,7 +85,7 @@ class QueueServiceTests(unittest.TestCase):
                 window.cwd.set(str(self.root))
                 window.worker.set("Auto")
                 window._update_worker("Auto")
-                self.assertEqual(window.model_entry.cget("state"), "disabled")
+                self.assertEqual(window.model_choice.cget("state"), "disabled")
                 window.prompt.insert("1.0", "Review the folder")
                 session = dict(provider="claude_code", status="working", session_id="chat-a",
                                project="Demo", updated_at_ms=int(time.time()*1000)-1000)
