@@ -174,6 +174,25 @@ class TestParsersAndDB(unittest.TestCase):
             self.assertEqual(rl["primary_used_pct"], 15.0)
             self.assertEqual(rl["credits_balance"], "199.5")
 
+    def test_codex_blocked_request_keeps_last_real_limits(self) -> None:
+        real = {
+            "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": 1797200000},
+            "secondary": {"used_percent": 69.0, "window_minutes": 10080, "resets_at": 1797500000},
+        }
+        blank = {"limit_id": "premium", "primary": None, "secondary": None, "credits": {"balance": "0"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "rollout-1.jsonl"
+
+            def parse(*limits):
+                f.write_text("\n".join(json.dumps({
+                    "timestamp": f"2026-12-12T20:00:0{i}Z",
+                    "payload": {"type": "token_count", "info": None, "rate_limits": rl},
+                }) for i, rl in enumerate(limits)), encoding="utf-8")
+                return parse_codex_jsonl(f)[1]
+
+            self.assertEqual(parse(real, blank)["primary_used_pct"], 100.0)
+            self.assertIsNone(parse(blank))
+
     def test_antigravity_pool_split_and_cross_dir_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

@@ -151,7 +151,8 @@ def parse_codex_jsonl(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any] 
                 continue
 
             rl = payload.get("rate_limits")
-            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary") or rl.get("credits")):
+            # A blocked request logs a record with no windows; it must not replace the real limits.
+            if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
                 primary = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
                 secondary = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else {}
                 credits = rl.get("credits") if isinstance(rl.get("credits"), dict) else {}
