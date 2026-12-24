@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from delegate import worker_efforts, worker_models
+from delegate import resolve_worker_model_and_effort, worker_efforts, worker_models
 from queue_service import summarize_result
 from task_queue import BLOCKED, LOCAL_START_FORMAT, waiting_reason
 import ui_theme as ui
@@ -599,7 +599,10 @@ class QueueWindow(tk.Toplevel):
             timing += f' · Due {_local_time(task["due_at"])}'
         if live:
             timing += f"\n{self._waiting_reason(task)[1]}"
-        model = "".join(f" · {task[key]}" for key in ("model", "effort") if task.get(key))
+        effort = task.get("effort")
+        if not effort and task["worker"] != "auto":
+            effort = resolve_worker_model_and_effort(task["worker"])[1]
+        model = "".join(f" · {value}" for value in (task.get("model"), effort) if value)
         mode = next(label for label, value in MODES.items() if value == task["mode"])
         return (
             f'{task["worker"].capitalize()} · {mode}{model}\n'
