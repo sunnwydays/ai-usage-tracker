@@ -255,6 +255,7 @@ class UsageOverlayApp:
         self._last_errors: list[str] = []
         self._drag_origin: tuple[int, int] | None = None
         self._quitting = False
+        self.restart_requested = False
 
         self._claude_status_dir = Path(claude_status_dir) if claude_status_dir is not None else default_status_dir()
         self._dismissed_path = Path(dismissed_path) if dismissed_path is not None else (DATA_DIR / "claude_dismissed.json")
@@ -1629,6 +1630,7 @@ class UsageOverlayApp:
             on_toggle_startup=lambda: self.root.after(0, self.toggle_startup),
             on_open_data=lambda: self.root.after(0, self.open_data_folder),
             on_quit=lambda: self.root.after(0, self.quit_app),
+            on_restart=lambda: self.root.after(0, self.restart_app),
             is_visible_cb=self._is_window_shown,
             is_topmost_cb=lambda: bool(self.cfg.get("always_on_top", True)),
             is_startup_cb=is_startup_enabled,
@@ -1640,6 +1642,11 @@ class UsageOverlayApp:
             is_overlay_mode_cb=lambda: self._overlay_mode,
         )
         self.tray.start()
+
+    def restart_app(self) -> None:
+        # main() launches the new instance once this one releases its mutex.
+        self.restart_requested = True
+        self.quit_app()
 
     def quit_app(self) -> None:
         if self._quitting:

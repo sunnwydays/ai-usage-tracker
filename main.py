@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 import datetime
 from pathlib import Path
+import subprocess
 import sys
 
 from config import DB_PATH, DEFAULT_LIMITS, load_config
@@ -133,6 +134,10 @@ def main(argv: list[str] | None = None) -> int:
     service = QueueService(Path.home() / ".ai-usage-tracker")
     app = UsageOverlayApp(db=db, cfg=cfg, start_minimized=args.minimized, queue_service=service)
     app.run()
+    if app.restart_requested:
+        # The new instance would defer to this one while the mutex is still held.
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(mutex))
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
     return 0
 
 

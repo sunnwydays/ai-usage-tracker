@@ -63,6 +63,7 @@ CMD_QUIT = 1006
 CMD_ADVISOR = 1007
 CMD_SOUND = 1008
 CMD_OVERLAY_MODE = 1009
+CMD_RESTART = 1010
 
 
 class WNDCLASSEXW(ctypes.Structure):
@@ -252,6 +253,7 @@ class Win32TrayIcon:
         is_sound_cb: Callable[[], bool] | None = None,
         on_toggle_overlay_mode: Callable[[], None] | None = None,
         is_overlay_mode_cb: Callable[[], bool] | None = None,
+        on_restart: Callable[[], None] | None = None,
         icon_path: Path = ICON_PATH,
     ) -> None:
         self.on_toggle = on_toggle
@@ -261,6 +263,7 @@ class Win32TrayIcon:
         self.on_toggle_startup = on_toggle_startup
         self.on_open_data = on_open_data
         self.on_quit = on_quit
+        self.on_restart = on_restart
         self.is_visible_cb = is_visible_cb
         self.is_topmost_cb = is_topmost_cb
         self.is_startup_cb = is_startup_cb
@@ -386,6 +389,8 @@ class Win32TrayIcon:
 
             user32.AppendMenuW(hmenu, MF_STRING, CMD_OPEN_DATA, "Open Data Folder")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+            if self.on_restart is not None:
+                user32.AppendMenuW(hmenu, MF_STRING, CMD_RESTART, "Restart")
             user32.AppendMenuW(hmenu, MF_STRING, CMD_QUIT, "Quit")
 
             pt = wintypes.POINT()
@@ -418,6 +423,8 @@ class Win32TrayIcon:
                 self.on_toggle_startup()
             elif cmd == CMD_OPEN_DATA:
                 self.on_open_data()
+            elif cmd == CMD_RESTART and self.on_restart is not None:
+                self.on_restart()
             elif cmd == CMD_QUIT:
                 self.on_quit()
         finally:

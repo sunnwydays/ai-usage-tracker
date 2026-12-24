@@ -43,7 +43,7 @@ Built on Python 3.12 (`tkinter`, `sqlite3`, `ctypes`), `Pillow` and `customtkint
 **Controls.**
 - `⧉` overlay ↔ normal window · `📌` always on top · `⚙` settings · `▾` collapse · `✕` hide to tray (`Esc` too)
 - Drag the header to move; double-click it to snap above the bottom-right taskbar.
-- Right-click the tray icon for refresh, sound, mode, startup, data folder and quit. Drag the tray icon onto the Windows 11 taskbar for one-click toggling.
+- Right-click the tray icon for refresh, sound, mode, startup, data folder, restart and quit. Drag the tray icon onto the Windows 11 taskbar for one-click toggling.
 
 ## Task queue
 
