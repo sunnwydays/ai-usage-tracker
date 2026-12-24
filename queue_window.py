@@ -599,13 +599,18 @@ class QueueWindow(tk.Toplevel):
             timing += f' · Due {_local_time(task["due_at"])}'
         if live:
             timing += f"\n{self._waiting_reason(task)[1]}"
-        effort = task.get("effort")
-        if not effort and task["worker"] != "auto":
-            effort = resolve_worker_model_and_effort(task["worker"])[1]
-        model = "".join(f" · {value}" for value in (task.get("model"), effort) if value)
+        worker = task["worker"]
+        agent = worker.capitalize()
+        if worker != "auto":
+            model, effort = resolve_worker_model_and_effort(
+                worker, model=task.get("model"), effort=task.get("effort"))
+            model = model.removeprefix(f"{worker}-")
+            if worker == "gemini":
+                model = model.removesuffix(f"-{effort}")
+            agent += f" {model} {effort}"
         mode = next(label for label, value in MODES.items() if value == task["mode"])
         return (
-            f'{task["worker"].capitalize()} · {mode}{model}\n'
+            f'{agent} • {mode}\n'
             f'{schedule}{timing}\n{task["cwd"]}\n\n{task["prompt"]}'
         )
 

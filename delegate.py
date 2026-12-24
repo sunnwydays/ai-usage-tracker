@@ -319,7 +319,7 @@ def ensure_project_plans(project_name: str, plans_root: Path | None = None) -> d
 
 
 CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna")
-CLAUDE_MODELS = ("fable", "opus", "sonnet", "haiku")
+CLAUDE_MODELS = ("claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5")
 GEMINI_MODELS = tuple(f"gemini-{name}-medium" for name in ("4-hydrogen", "4-neon", "4-carbon", "helium"))
 
 
@@ -356,7 +356,7 @@ def resolve_worker_model_and_effort(
     standard, deep = {
         "codex": ("gpt-6.2-sol", "gpt-6.2-astra"),
         "gemini": ("gemini-4-hydrogen-medium", "gemini-4-neon-medium"),
-        "claude": ("sonnet", "opus"),
+        "claude": ("claude-sonnet-5-6", "claude-opus-5-6"),
     }[worker]
     prefix = f"DELEGATE_{worker.upper()}"
     env_effort = os.environ.get(f"{prefix}_EFFORT", "medium").strip().lower()
