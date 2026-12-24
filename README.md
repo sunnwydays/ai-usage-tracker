@@ -67,7 +67,7 @@ Click **Queue** in the overlay header. Pick a project folder, worker, mode, opti
 | After task succeeds | When the given task ID succeeds |
 | After chat finishes | When a selected running chat ends its turn (doesn't check that the work succeeded) |
 
-**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (20% by default). The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 3 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
+**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (20% by default). The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 10 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
 
 Workers run with your local CLI sign-ins and permissions, so use trusted projects and prompts only.
 
