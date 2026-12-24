@@ -67,7 +67,7 @@ Click **Queue** in the overlay header. Pick a project folder, worker, mode, opti
 | After task succeeds | When the given task ID succeeds |
 | After chat finishes | When a selected running chat ends its turn (doesn't check that the work succeeded) |
 
-**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (20% by default). The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 10 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
+**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (0% by default). If a worker's quota is unknown, the task is tried anyway. The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 10 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
 
 **Status.** The line under the window title and each task row say what the queue is doing or why a task is waiting. Windows notifications announce when a task starts, succeeds, fails, or is due but can't start.
 

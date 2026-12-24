@@ -46,18 +46,27 @@ def _candidates(worker: str, pools: dict) -> dict:
     return {k: v for k, v in pools.items() if k in PROVIDERS and v.get("installed", True)}
 
 
+def _quota_known(pool: dict) -> bool:
+    return pool.get("rem_5h") is not None and pool.get("rem_7d") is not None
+
+
 def select_worker(worker: str, pools: dict, five: int, weekly: int, now: int) -> str | None:
+    candidates = _candidates(worker, pools)
+    if worker != "auto" and not _quota_known(candidates.get(worker, {})):
+        return worker  # Try it: a real limit comes back as a clear failure.
     eligible = {
-        k: pool for k, pool in _candidates(worker, pools).items()
+        k: pool for k, pool in candidates.items()
         if (pool.get("rem_5h") or 0) > five and (pool.get("rem_7d") or 0) > weekly
     }
+    if not eligible:
+        return next((k for k, pool in candidates.items() if not _quota_known(pool)), None)
     if len(eligible) < 2:
-        return next(iter(eligible), None)
+        return next(iter(eligible))
     return compute_advice(eligible, now, preferred="claude")["top_worker"]
 
 
 # Reasons a due task is stuck, as opposed to simply not due yet.
-BLOCKED = {"sync", "unknown", "quota"}
+BLOCKED = {"sync", "quota"}
 
 
 def waiting_reason(
@@ -91,8 +100,8 @@ def waiting_reason(
         return "quota", "No installed worker has quota above both reserves"
     name = task["worker"].capitalize()
     pool = pools.get(task["worker"], {})
-    if pool.get("rem_5h") is None or pool.get("rem_7d") is None:
-        return "unknown", f"{name} quota is unknown. Send {name} any message, then click Refresh."
+    if not _quota_known(pool):
+        return "ready", f"{name} quota is unknown, trying anyway within 30 seconds"
     for label, left, reserve in (("5h", pool["rem_5h"], five), ("7d", pool["rem_7d"], weekly)):
         if left <= reserve:
             return "quota", f"{name} has {left:.0f}% of its {label} quota left and needs more than {reserve}%"
@@ -154,8 +163,8 @@ class TaskQueue:
                 CREATE TABLE IF NOT EXISTS queue_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     paused INTEGER NOT NULL DEFAULT 0,
-                    five INTEGER NOT NULL DEFAULT 20,
-                    weekly INTEGER NOT NULL DEFAULT 20
+                    five INTEGER NOT NULL DEFAULT 0,
+                    weekly INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO queue_settings (id) VALUES (1);
                 """

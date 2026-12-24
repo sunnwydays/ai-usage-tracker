@@ -73,14 +73,13 @@ class QueueServiceTests(unittest.TestCase):
 
     def test_blocked_task_is_announced_once_per_cause(self):
         self.add()
+        self.queue.set_reserves(20, 20)
         low = {"claude": {"rem_5h": 5, "rem_7d": 60}}
         self.service.report_blocked(low)
         self.service.report_blocked({"claude": {"rem_5h": 4, "rem_7d": 60}})
         (kind, _title, reason), = self.drain()
         self.assertEqual(kind, "blocked")
         self.assertIn("5%", reason)
-        self.service.report_blocked({"codex": {}})
-        self.assertIn("unknown", self.drain()[0][2])
         self.service.report_blocked(self.pools)
         self.assertEqual(self.drain(), [])
         self.service.report_blocked({}, "disk offline")
@@ -91,6 +90,7 @@ class QueueServiceTests(unittest.TestCase):
         from queue_window import QueueWindow
 
         self.add()
+        self.queue.set_reserves(20, 20)
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
@@ -110,12 +110,22 @@ class QueueServiceTests(unittest.TestCase):
         self.assertIn("Succeeded", window.history_list.get(0))
 
     def test_codex_requires_real_limits(self):
-        advice = {"codex": {}, "claude_code": {}, "antigravity_gemini": {}}
-        self.assertNotIn("codex", worker_pools(advice, None))
+        advice = {"codex": {"rem_5h": 100}, "claude_code": {}, "antigravity_gemini": {}}
+        self.assertNotIn("rem_5h", worker_pools(advice, None)["codex"])
         limits = dict(primary_used_pct=0, secondary_used_pct=20, primary_resets_at=1)
-        self.assertNotIn("codex", worker_pools(advice, limits))
+        self.assertNotIn("rem_5h", worker_pools(advice, limits)["codex"])
         limits["secondary_resets_at"] = 2
-        self.assertIn("codex", worker_pools(advice, limits))
+        self.assertIn("rem_5h", worker_pools(advice, limits)["codex"])
+
+    def test_unknown_quota_is_tried_but_known_empty_quota_waits(self):
+        from task_queue import select_worker
+
+        self.assertEqual(self.queue.settings(), {"paused": False, "five": 0, "weekly": 0})
+        empty, unknown = {"rem_5h": 0, "rem_7d": 50}, {"installed": True}
+        self.assertEqual(select_worker("codex", {"codex": unknown}, 0, 0, 1), "codex")
+        self.assertIsNone(select_worker("codex", {"codex": empty}, 0, 0, 1))
+        self.assertEqual(select_worker("auto", {"claude": empty, "codex": unknown}, 0, 0, 1), "codex")
+        self.assertEqual(select_worker("auto", {**self.pools, "codex": unknown}, 0, 0, 1), "claude")
 
     def test_minimized_overlay_queues_and_dispatches_only_after_clean_sync(self):
         import copy
@@ -203,6 +213,7 @@ class QueueServiceTests(unittest.TestCase):
         self.assertEqual(len(list((self.root / "imported").glob("*.error.txt"))), 1)
 
     def test_only_one_launch_per_refresh_and_errors_recorded(self):
+        self.queue.set_reserves(20, 20)
         self.add()
         self.add()
         with patch("queue_service.run_task", side_effect=RuntimeError("offline")) as run:

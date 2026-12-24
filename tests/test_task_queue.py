@@ -87,6 +87,7 @@ class TestTaskQueue(unittest.TestCase):
 
     def test_auto_waits_for_installed_worker_above_both_reserves(self):
         self.add(worker="auto")
+        self.queue.set_reserves(20, 20)
         usage = pools(100, 100)
         usage["codex"]["installed"] = False
         usage["claude"] = {"rem_5h": 20, "rem_7d": 100}
@@ -132,8 +133,6 @@ class TestTaskQueue(unittest.TestCase):
         self.assertTrue(reopened.pending(NOW))
         self.assertIsNone(reopened.claim(pools(five=25), NOW))
         self.assertIsNone(reopened.claim(pools(weekly=40), NOW))
-        self.assertIsNone(reopened.claim(pools(weekly=None), NOW))
-        self.assertIsNone(reopened.claim({}, NOW))
         self.assertEqual(reopened.claim(pools(26, 41), NOW)["id"], task_id)
 
     def test_invalid_metadata_is_rejected_before_insert(self):
@@ -182,6 +181,7 @@ class TestTaskQueue(unittest.TestCase):
         self.assertEqual(self.queue.claim(pools(), NOW + 120)["id"], task_id)
 
     def test_one_shot_reset_keeps_due_date_while_waiting_for_reserve(self):
+        self.queue.set_reserves(20, 20)
         due = NOW + 60
         task_id = self.add(schedule="reset", pools=pools(reset=due))
         self.assertFalse(self.queue.pending(NOW))

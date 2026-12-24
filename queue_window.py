@@ -42,7 +42,7 @@ STATUS_COLORS = {"done": ui.GREEN, "failed": ui.RED, "interrupted": ui.RED}
 WAIT_LABELS = {
     "running": "Running", "chat": "Waiting for chat", "paused": "Paused", "after": "Waiting for task",
     "time": "Scheduled", "turn": "Next up", "sync": "Blocked: usage error", "refresh": "Checking usage",
-    "reset": "Waiting for reset", "quota": "Waiting for quota", "unknown": "Blocked: quota unknown",
+    "reset": "Waiting for reset", "quota": "Waiting for quota",
     "ready": "Starting soon",
 }
 
