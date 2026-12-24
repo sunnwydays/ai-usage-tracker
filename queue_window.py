@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import re
 import time
@@ -45,6 +46,27 @@ WAIT_LABELS = {
     "reset": "Waiting for reset", "quota": "Waiting for quota",
     "ready": "Starting soon",
 }
+
+
+# The path blocks run_task appends to a result; buttons replace them on screen.
+ARTIFACTS = re.compile(
+    r"(?:^|\n\n)(?:Worktree|Worker log|Final response)\n([^\n]+)(?:\nErrors\n[^\n]+)?(?=\n\n|$)"
+)
+# Only these fixed names are opened, since workers control the other files.
+RUN_FILES = {"Response": "final.txt", "Log": "worker.log", "Errors": "stderr.log",
+             "Worktree": "worktree", "Folder": ""}
+
+
+def _run_folder(result: str, runs: Path) -> Path | None:
+    """The folder under runs that holds this result's files."""
+    for name in ARTIFACTS.findall(result):
+        try:
+            parts = Path(name).resolve().relative_to(runs.resolve()).parts
+        except (OSError, ValueError):
+            continue
+        if parts and (runs / parts[0]).is_dir():
+            return runs / parts[0]
+    return None
 
 
 def _status_name(status: str) -> str:
@@ -279,6 +301,33 @@ class QueueWindow(tk.Toplevel):
         self.result = self._text(result_card, 4)
         self.result.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(self._px(4), 0))
         self.result.configure(state="disabled")
+        side = self._frame(result_card)
+        side.grid(row=1, column=2, sticky="n", padx=(self._px(8), 0), pady=(self._px(4), 0))
+        self.show_details = False
+        self.details_button = self._button(side, "Details", lambda: self._set_details(not self.show_details))
+        self.run_folder = None
+        self.file_buttons = {}
+        for label, name in RUN_FILES.items():
+            self.file_buttons[label] = self._button(side, label, lambda name=name: self._open(name))
+            self.file_buttons[label].configure(state="disabled")
+        order = ("Folder", "Response", "Log", "Errors", "Worktree")
+        buttons = [self.details_button, *(self.file_buttons[label] for label in order)]
+        for index, button in enumerate(buttons):
+            button.configure(width=self._px(72))
+            button.grid(row=index // 2, column=index % 2, padx=(0, self._px(4)), pady=(0, self._px(4)))
+
+    def _open(self, name):
+        try:
+            os.startfile(self.run_folder / name)
+        except OSError as error:
+            messagebox.showerror("Could not open", str(error), parent=self)
+
+    def _show_files(self, result):
+        self.run_folder = _run_folder(result, self.queue.path.parent / "runs")
+        for label, name in RUN_FILES.items():
+            path = self.run_folder / name if self.run_folder else None
+            found = path is not None and path.exists() and (path.is_dir() or path.stat().st_size > 0)
+            self.file_buttons[label].configure(state="normal" if found else "disabled")
 
     def _choose_folder(self):
         folder = filedialog.askdirectory(parent=self, initialdir=self.cwd.get() or None)
@@ -476,6 +525,11 @@ class QueueWindow(tk.Toplevel):
     def _select_list(self, widget):
         other = self.history_list if widget is self.task_list else self.task_list
         other.selection_clear(0, "end")
+        self._set_details(False)
+
+    def _set_details(self, show):
+        self.show_details = show
+        self.details_button.configure(text="Output" if show else "Details")
         self._show_result()
 
     @staticmethod
@@ -563,18 +617,19 @@ class QueueWindow(tk.Toplevel):
             state="normal" if task and task["status"] in ACTIVE_STATUSES
             and not task.get("cancel_requested") else "disabled",
         )
-        title = "Task details"
+        title, raw, output, details = "Output", "", "Select a task or run to see its output.", ""
         if task:
             title = f'Task #{task["id"]} · {_status_name(task["status"])}'
-            result = self._task_details(task, live=True)
-            if task.get("result"):
-                result += f'\n\n{task["result"]}'
+            raw = task.get("result") or ""
+            output, details = "No output yet.", self._task_details(task, live=True)
         elif run:
             title = f'Task #{run["task_id"]} · {_status_name(run["status"])} · {_local_time(run["finished_at"])}'
-            result = self._task_details(owner, live=False) if owner else ""
-            result += ("\n\n" if result else "") + (run.get("result") or "No output recorded.")
-        else:
-            result = "Select a task or run to see its details."
+            raw = run.get("result") or ""
+            output = "No output recorded."
+            details = self._task_details(owner, live=False) if owner else ""
+        output = ARTIFACTS.sub("", raw).strip() or output
+        result = (details or "Select a task or run to see its details.") if self.show_details else output
+        self._show_files(raw)
         self.result_label.configure(text=title)
         if self.result.get("1.0", "end-1c") != result:
             self.result.configure(state="normal")
