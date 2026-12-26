@@ -21,6 +21,9 @@ PROVIDERS = (
 )
 
 
+CLAUDE_LIVE_KEEP_S = 900  # how long a live Claude reading beats the log estimate
+
+
 def _expand_daily_triggers(hhmm_list: list[str], now_ts: int, min_ts: int) -> list[int]:
     """Expand daily local wall-clock trigger times (HH:MM) into UTC epoch timestamps in [min_ts, now_ts]."""
     parsed: list[tuple[int, int]] = []
@@ -464,6 +467,13 @@ class UsageDB:
             anc = anchors.get(p) if isinstance(anchors.get(p), dict) else {}
             a5 = int(anc["5h"]) if anc.get("5h") is not None else None
             a7 = int(anc["7d"]) if anc.get("7d") is not None else None
+            # A logged rejection gives a real 5h reset: nothing before it counts in the next window.
+            if p == "claude_code":
+                last_5h = next(
+                    (r["primary_resets_at"] for r in rl_rows if r["provider"] == p), None
+                )
+                if last_5h is not None and int(last_5h) <= now:
+                    a5 = max(a5 or 0, int(last_5h))
             weekly_fixed = bool(anc.get("weekly_fixed", False))
             daily_5h = anc.get("daily_5h_triggers") or []
 
@@ -538,7 +548,13 @@ def resolve_pool_remaining(
 ) -> dict[str, Any]:
     """Resolve remaining 5h/7d percentages and reset timestamps for a provider pool."""
     rl = (rate_limits or {}).get(provider_key)
-    if provider_key in ("antigravity_gemini", "antigravity_partner") and rl is not None:
+    live = rl if provider_key.startswith("antigravity_") else None
+    if provider_key == "claude_code":
+        snap = (rate_limits or {}).get("claude_live")
+        if snap is not None and now_ts - snap["captured_at"] < CLAUDE_LIVE_KEEP_S:
+            live = snap
+    if live is not None:
+        rl = live
         p_used = 0.0 if rl["primary_expired"] else float(rl["primary_used_pct"] or 0.0)
         s_used = 0.0 if rl["secondary_expired"] else float(rl["secondary_used_pct"] or 0.0)
         rem_5h = max(0.0, min(100.0, 100.0 - p_used))

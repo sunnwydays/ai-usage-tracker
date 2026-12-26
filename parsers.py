@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -491,6 +492,35 @@ def fetch_antigravity_rate_limits(
     return snapshots
 
 
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+
+def fetch_claude_rate_limits(cred_path: Path, now_ts: int | None = None) -> dict[str, Any] | None:
+    """Account-wide Claude usage using Claude Code's saved login, or None.
+
+    Only reads the token: refreshing it here could log Claude Code out.
+    """
+    now = int(time.time() if now_ts is None else now_ts)
+    try:
+        oauth = json.loads(cred_path.read_text(encoding="utf-8"))["claudeAiOauth"]
+        if float(oauth.get("expiresAt") or 0) / 1000 <= now:
+            return None
+        req = urllib.request.Request(CLAUDE_USAGE_URL, headers={
+            "Authorization": f"Bearer {oauth['accessToken']}",
+            "anthropic-beta": "oauth-2025-04-20",
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.load(resp)
+        snap: dict[str, Any] = {"provider": "claude_live", "captured_at": now}
+        for prefix, name, minutes in (("primary", "five_hour", 300), ("secondary", "seven_day", 10080)):
+            snap[f"{prefix}_used_pct"] = float(data[name]["utilization"])
+            snap[f"{prefix}_window_min"] = minutes
+            snap[f"{prefix}_resets_at"] = parse_iso_ts(data[name].get("resets_at"))
+        return snap
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def sync_all(
     db: UsageDB,
     cfg: dict[str, Any],
@@ -554,6 +584,13 @@ def sync_all(
     )
     if should_fetch_ag:
         for snap in fetch_antigravity_rate_limits(now_ts=now_ts):
+            db.upsert_rate_limit(snap)
+
+    claude_projects = (cfg.get("roots") or {}).get("claude_projects")
+    if claude_projects and cfg.get("live_claude", True):
+        cred = Path(os.path.expandvars(os.path.expanduser(claude_projects))).parent / ".credentials.json"
+        snap = fetch_claude_rate_limits(cred, now_ts=now_ts)
+        if snap:
             db.upsert_rate_limit(snap)
 
     return {
