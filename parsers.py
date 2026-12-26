@@ -338,6 +338,25 @@ def _iter_files(root: Path, filename_suffix: str = ".jsonl", exact_name: str | N
     return found
 
 
+def extra_roots(cfg: dict[str, Any]) -> list[tuple[str, Path]]:
+    """(source_type, folder) for each usable entry in extra_roots."""
+    found: list[tuple[str, Path]] = []
+    for extra in cfg.get("extra_roots") or []:
+        if isinstance(extra, dict):
+            source = str(extra.get("type", "")).lower()
+            if extra.get("path") and source in ("claude", "codex", "antigravity"):
+                found.append((source, Path(extra["path"])))
+        elif isinstance(extra, str) and extra:
+            low = extra.lower()
+            if ".claude" in low:
+                found.append(("claude", Path(extra)))
+            elif ".codex" in low:
+                found.append(("codex", Path(extra)))
+            elif ".gemini" in low or "antigravity" in low:
+                found.append(("antigravity", Path(extra)))
+    return found
+
+
 def _gather_sources(cfg: dict[str, Any]) -> list[tuple[str, Path]]:
     """Collect (source_type, file_path) tuples from configured and extra roots."""
     roots = cfg.get("roots") or {}
@@ -366,28 +385,11 @@ def _gather_sources(cfg: dict[str, Any]) -> list[tuple[str, Path]]:
         if ag_root:
             add_files("antigravity", _iter_files(Path(ag_root), exact_name="transcript.jsonl"))
 
-    for extra in cfg.get("extra_roots") or []:
-        if isinstance(extra, dict):
-            etype = str(extra.get("type", "")).lower()
-            epath = extra.get("path")
-            if not epath:
-                continue
-            p = Path(epath)
-            if etype == "claude":
-                add_files("claude", _iter_files(p, ".jsonl"))
-            elif etype == "codex":
-                add_files("codex", _iter_files(p, ".jsonl"))
-            elif etype == "antigravity":
-                add_files("antigravity", _iter_files(p, exact_name="transcript.jsonl"))
-        elif isinstance(extra, str) and extra:
-            p = Path(extra)
-            low = extra.lower()
-            if ".claude" in low:
-                add_files("claude", _iter_files(p, ".jsonl"))
-            elif ".codex" in low:
-                add_files("codex", _iter_files(p, ".jsonl"))
-            elif ".gemini" in low or "antigravity" in low:
-                add_files("antigravity", _iter_files(p, exact_name="transcript.jsonl"))
+    for source, p in extra_roots(cfg):
+        if source == "antigravity":
+            add_files(source, _iter_files(p, exact_name="transcript.jsonl"))
+        else:
+            add_files(source, _iter_files(p, ".jsonl"))
 
     return targets
 

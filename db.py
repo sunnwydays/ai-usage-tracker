@@ -461,6 +461,7 @@ class UsageDB:
                 by_provider.setdefault(r["provider"], []).append((int(r["timestamp"]), float(r["w"])))
 
             rl_rows = con.execute("SELECT * FROM rate_limit_snapshots").fetchall()
+            sources = {r["source"] for r in con.execute("SELECT DISTINCT source FROM file_state")}
 
         providers_data: dict[str, dict[str, Any]] = {}
         for p, evs in by_provider.items():
@@ -510,6 +511,7 @@ class UsageDB:
                 "w_7d": w_7d,
                 "resets_7d_at": e7,
                 "oldest_7d_ts": oldest_7d,
+                "events": len(evs),
             }
 
         rate_limits: dict[str, dict[str, Any]] = {}
@@ -534,6 +536,7 @@ class UsageDB:
             "providers": providers_data,
             "rate_limits": rate_limits,
             "codex_rate_limits": rate_limits.get("codex"),
+            "sources": sources,  # Tools whose logs were ever read.
         }
 
 
@@ -546,19 +549,23 @@ def resolve_pool_remaining(
     *,
     calibrated: bool = False,
 ) -> dict[str, Any]:
-    """Resolve remaining 5h/7d percentages and reset timestamps for a provider pool."""
+    """Resolve remaining 5h/7d percentages (None if unreported) and reset timestamps for a provider pool."""
     rl = (rate_limits or {}).get(provider_key)
-    live = rl if provider_key.startswith("antigravity_") else None
+    live = rl if provider_key == "codex" or provider_key.startswith("antigravity_") else None
     if provider_key == "claude_code":
         snap = (rate_limits or {}).get("claude_live")
         if snap is not None and now_ts - snap["captured_at"] < CLAUDE_LIVE_KEEP_S:
             live = snap
     if live is not None:
         rl = live
-        p_used = 0.0 if rl["primary_expired"] else float(rl["primary_used_pct"] or 0.0)
-        s_used = 0.0 if rl["secondary_expired"] else float(rl["secondary_used_pct"] or 0.0)
-        rem_5h = max(0.0, min(100.0, 100.0 - p_used))
-        rem_7d = max(0.0, min(100.0, 100.0 - s_used))
+
+        def remaining(window: str) -> float | None:
+            if rl[f"{window}_expired"]:
+                return 100.0
+            used = rl[f"{window}_used_pct"]
+            return None if used is None else max(0.0, min(100.0, 100.0 - float(used)))
+
+        rem_5h, rem_7d = remaining("primary"), remaining("secondary")
         r5 = None if rl["primary_expired"] else rl["primary_resets_at"]
         r7 = None if rl["secondary_expired"] else rl["secondary_resets_at"]
         return {

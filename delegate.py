@@ -19,9 +19,10 @@ import time
 from typing import Any
 
 from advisor import compute_advice
-from config import DB_PATH, DEFAULT_LIMITS, get_plans_root, load_config
-from db import UsageDB, resolve_pool_remaining
+from config import DB_PATH, get_plans_root, load_config
+from db import UsageDB
 from parsers import sync_all
+from providers import quota_known, usage_pools
 
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_TIERS = ("standard", "deep")
@@ -380,65 +381,12 @@ def resolve_worker_model_and_effort(
 
 def _compute_pool_percentages(db: UsageDB, cfg: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int]:
     dual = db.query_dual_window_usage(reset_anchors=cfg.get("reset_anchors"))
-    now_ts = int(dual["now_ts"])
-    providers = dual["providers"]
-    rate_limits = dual.get("rate_limits") or {}
-    limits = cfg.get("limits") or DEFAULT_LIMITS
-    calibrated = cfg.get("calibrated") or {}
-    show_partner = bool(cfg.get("show_antigravity_partner", False))
-
-    pool_defs = [
-        ("claude_code", "Claude Code", "Claude"),
-        (
-            "antigravity_gemini",
-            "Antigravity (Gemini)" if show_partner else "Antigravity",
-            "AG Gemini" if show_partner else "Antigravity",
-        ),
-    ]
-    if show_partner:
-        pool_defs.append(("antigravity_partner", "Antigravity (Partner)", "AG Partner"))
-
-    pools: dict[str, dict[str, Any]] = {}
-    for key, label, short in pool_defs:
-        st = providers[key]
-        lim = limits.get(key) or DEFAULT_LIMITS[key]
-        res = resolve_pool_remaining(
-            key,
-            st,
-            lim,
-            rate_limits,
-            now_ts,
-            calibrated=bool(calibrated.get(key)),
-        )
-        pools[key] = {
-            "label": label,
-            "short": short,
-            "rem_5h": round(res["rem_5h"], 1),
-            "rem_7d": round(res["rem_7d"], 1),
-            "resets_5h_at": res["resets_5h_at"],
-            "resets_7d_at": res["resets_7d_at"],
-        }
-
-    rl = dual.get("codex_rate_limits")
-    if rl:
-        p_used = 0.0 if rl["primary_expired"] else float(rl["primary_used_pct"] or 0.0)
-        s_used = 0.0 if rl["secondary_expired"] else float(rl["secondary_used_pct"] or 0.0)
-        p_rem = max(0.0, min(100.0, 100.0 - p_used))
-        s_rem = max(0.0, min(100.0, 100.0 - s_used))
-        r5 = None if rl["primary_expired"] else rl["primary_resets_at"]
-        r7 = None if rl["secondary_expired"] else rl["secondary_resets_at"]
-    else:
-        p_rem, s_rem, r5, r7 = 100.0, 100.0, None, None
-
-    pools["codex"] = {
-        "label": "Codex",
-        "short": "Codex",
-        "rem_5h": round(p_rem, 1),
-        "rem_7d": round(s_rem, 1),
-        "resets_5h_at": r5,
-        "resets_7d_at": r7,
-    }
-    return pools, now_ts
+    pools = usage_pools(dual, cfg)
+    for pool in pools.values():
+        for window in ("rem_5h", "rem_7d"):
+            if pool[window] is not None:
+                pool[window] = round(pool[window], 1)
+    return pools, int(dual["now_ts"])
 
 
 def choose_worker(
@@ -448,26 +396,24 @@ def choose_worker(
     codex_bin: str | None = None,
     agy_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Check usage across pools and pick the best offload worker (codex or gemini)."""
+    """Pick the offload worker (codex or gemini) with the most quota left, out of those whose quota is known."""
     if do_sync:
         sync_all(db, cfg)
 
     pools, now_ts = _compute_pool_percentages(db, cfg)
     advice = compute_advice(pools, now_ts=now_ts, preferred="claude_code")
 
-    claude = pools["claude_code"]
-    offload_recommended = (claude["rem_7d"] <= 20.0) or (claude["rem_5h"] <= 20.0)
+    claude = pools.get("claude_code", {})
+    offload_recommended = quota_known(claude) and min(claude["rem_5h"], claude["rem_7d"]) <= 20.0
 
     resolved_codex = codex_bin if codex_bin is not None else find_codex_bin()
     resolved_agy = agy_bin if agy_bin is not None else find_agy_bin()
 
     candidates: list[tuple[tuple[float, float], str]] = []
-    if resolved_codex:
-        c = pools["codex"]
-        candidates.append(((min(c["rem_5h"], c["rem_7d"]), c["rem_7d"]), "codex"))
-    if resolved_agy:
-        g = pools["antigravity_gemini"]
-        candidates.append(((min(g["rem_5h"], g["rem_7d"]), g["rem_7d"]), "gemini"))
+    for binary, key, worker in ((resolved_codex, "codex", "codex"), (resolved_agy, "antigravity_gemini", "gemini")):
+        pool = pools.get(key, {})
+        if binary and quota_known(pool):
+            candidates.append(((min(pool["rem_5h"], pool["rem_7d"]), pool["rem_7d"]), worker))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
     recommended_worker = candidates[0][1] if candidates else None
@@ -1232,10 +1178,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     print("=== Usage & Delegation Status ===")
-    for key in ("claude_code", "codex", "antigravity_gemini", "antigravity_partner"):
-        p = res["pools"][key]
-        print(f"  {p['label']:<22} 5h: {p['rem_5h']:5.1f}% left  |  7d: {p['rem_7d']:5.1f}% left")
-    print(f"  Offload from Claude:   {'YES' if res['offload_recommended'] else 'No (Claude healthy)'}")
+    for p in res["pools"].values():
+        five, weekly = ("    —" if p[k] is None else f"{p[k]:5.1f}% left" for k in ("rem_5h", "rem_7d"))
+        print(f"  {p['label']:<22} " + (f"—  {p['note']}" if p["note"] else f"5h: {five}  |  7d: {weekly}")
+              + (" (est.)" if p["est"] else ""))
+    healthy = "Claude healthy" if quota_known(res["pools"].get("claude_code", {})) else "Claude usage unknown"
+    print(f"  Offload from Claude:   {'YES' if res['offload_recommended'] else f'No ({healthy})'}")
     print(f"  Recommended worker:    {res['recommended_worker'] or 'NONE FOUND'}")
     for worker, models in defaults.items():
         print(
@@ -1276,7 +1224,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         decision = choose_worker(db, cfg, do_sync=True)
         worker = decision["recommended_worker"]
         if not worker:
-            print("No worker binary (codex.exe or agy.exe) found on this system.", file=sys.stderr)
+            print("No installed worker (codex.exe or agy.exe) with known usage. Name one with --worker to try it anyway.",
+                  file=sys.stderr)
             return 2
         binary = decision["binaries"][worker]
     else:

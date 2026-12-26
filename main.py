@@ -10,9 +10,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from config import DB_PATH, DEFAULT_LIMITS, load_config
-from db import UsageDB, resolve_pool_remaining
+from config import DB_PATH, load_config
+from db import UsageDB
 from parsers import sync_all
+from providers import usage_pools
 
 ERROR_ALREADY_EXISTS = 183
 MUTEX_NAME = "Local\\AIUsageTrackerOverlayMutex"
@@ -62,46 +63,20 @@ def _print_summary(db: UsageDB, cfg: dict | None = None) -> None:
     cfg = cfg or load_config()
     dual = db.query_dual_window_usage(reset_anchors=cfg.get("reset_anchors"))
     now_ts = dual["now_ts"]
-    providers = dual["providers"]
-    rate_limits = dual.get("rate_limits") or {}
-    limits = cfg.get("limits") or DEFAULT_LIMITS
-    calibrated = cfg.get("calibrated") or {}
-    show_partner = bool(cfg.get("show_antigravity_partner", False))
 
-    rows = [
-        ("claude_code", "Claude Code"),
-        ("antigravity_gemini", "Antigravity (Gemini)" if show_partner else "Antigravity"),
-    ]
-    if show_partner:
-        rows.append(("antigravity_partner", "Antigravity (Partner)"))
+    def window(rem: float | None, resets_at: int | None) -> str:
+        return "    —" if rem is None else f"{rem:5.1f}% ({_fmt_reset(resets_at, now_ts)})"
 
     print("=== AI Usage Remaining (5h & 7d % left) ===")
-    for key, label in rows:
-        st = providers[key]
-        lim = limits.get(key) or DEFAULT_LIMITS[key]
-        res = resolve_pool_remaining(
-            key,
-            st,
-            lim,
-            rate_limits,
-            now_ts,
-            calibrated=bool(calibrated.get(key)),
-        )
-        r5 = _fmt_reset(res["resets_5h_at"], now_ts) if res["resets_5h_at"] is not None else "—"
-        r7 = _fmt_reset(res["resets_7d_at"], now_ts) if res["resets_7d_at"] is not None else "—"
-        print(f"  {label:<22} [{res['tag']}]  5h: {res['rem_5h']:5.1f}% ({r5})  |  7d: {res['rem_7d']:5.1f}% ({r7})")
-
-    rl = dual.get("codex_rate_limits")
-    if rl:
-        p_used = 0.0 if rl["primary_expired"] else float(rl["primary_used_pct"] or 0.0)
-        s_used = 0.0 if rl["secondary_expired"] else float(rl["secondary_used_pct"] or 0.0)
-        p_rem = max(0.0, min(100.0, 100.0 - p_used))
-        s_rem = max(0.0, min(100.0, 100.0 - s_used))
-        p_rst = "Reset" if rl["primary_expired"] else _fmt_reset(rl["primary_resets_at"], now_ts)
-        s_rst = "Reset" if rl["secondary_expired"] else _fmt_reset(rl["secondary_resets_at"], now_ts)
-        print(f"  {'Codex':<22} [Live]  5h: {p_rem:5.1f}% ({p_rst})  |  7d: {s_rem:5.1f}% ({s_rst})")
-    else:
-        print(f"  {'Codex':<22} [Live]  5h: 100.0% (—)  |  7d: 100.0% (—)")
+    pools = usage_pools(dual, cfg)
+    if not pools:
+        print("  No AI tools found")
+    for p in pools.values():
+        if p["note"]:
+            print(f"  {p['label']:<22} —  {p['note']}")
+            continue
+        print(f"  {p['label']:<22} [{'Est.' if p['est'] else 'Live'}]  5h: {window(p['rem_5h'], p['resets_5h_at'])}"
+              f"  |  7d: {window(p['rem_7d'], p['resets_7d_at'])}")
 
 
 def main(argv: list[str] | None = None) -> int:

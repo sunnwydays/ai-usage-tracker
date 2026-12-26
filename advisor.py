@@ -46,16 +46,21 @@ def compute_advice(
     now_ts: int,
     preferred: str = "claude_code",
 ) -> dict[str, str]:
-    """Compute usage-only spend order, alerts, and split recommendation."""
+    """Compute usage-only spend order, alerts, and split recommendation from the pools with known usage."""
     scored: list[tuple[float, str, dict[str, Any], float, bool]] = []
     raw_weights: dict[str, float] = {}
     alerts: list[str] = []
     expiring_notes: list[str] = []
     surplus_notes: list[str] = []
 
+    pools = {k: p for k, p in pools.items() if p.get("rem_5h") is not None and p.get("rem_7d") is not None}
+    if not pools:
+        return {"top_worker": "", "spend_first": "No usage known yet", "watch_out": "No usage known yet",
+                "split_line": "—"}
+
     for key, info in pools.items():
-        rem_5h = max(0.0, min(100.0, float(info.get("rem_5h", 100.0))))
-        rem_7d = max(0.0, min(100.0, float(info.get("rem_7d", 100.0))))
+        rem_5h = max(0.0, min(100.0, float(info["rem_5h"])))
+        rem_7d = max(0.0, min(100.0, float(info["rem_7d"])))
         resets_5h_at = info.get("resets_5h_at")
         resets_7d_at = info.get("resets_7d_at")
         short = str(info.get("short") or info.get("label") or key)
@@ -175,16 +180,17 @@ def compute_daily_tank(
     weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Compute aggregated daily budget countdown ('Today's Tank') across staggered 7d pools."""
+    pools = {k: p for k, p in pools.items() if p.get("rem_7d") is not None}
     if not pools:
         return {
             "tank_pct": 0.0,
             "bar_pct": 0.0,
             "used_pct": 0.0,
             "pace_pct": 0.0,
-            "status": "on_pace",
-            "status_text": "0% · on pace",
+            "status": "unknown",
+            "status_text": "—",
             "compact": True,
-            "pct_text": "0%",
+            "pct_text": "—",
         }
 
     w_src = weights if weights is not None else _DEFAULT_DAILY_TANK_WEIGHTS
@@ -211,7 +217,7 @@ def compute_daily_tank(
 
     for key, norm_w in norm_weights.items():
         info = pools[key]
-        rem_7d = max(0.0, min(100.0, float(info.get("rem_7d", 100.0))))
+        rem_7d = max(0.0, min(100.0, float(info["rem_7d"])))
         used_7d = 100.0 - rem_7d
         resets_7d_at = info.get("resets_7d_at")
 

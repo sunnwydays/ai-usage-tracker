@@ -32,9 +32,11 @@ Built on Python 3.12 (`tkinter`, `sqlite3`, `ctypes`), `Pillow` and `customtkint
 | Codex | `%USERPROFILE%\.codex\sessions\**\*.jsonl` (includes server-side `rate_limits`) |
 | Antigravity | `%USERPROFILE%\.gemini\antigravity\brain\…` and `antigravity-ide\brain\…` transcripts; `gemini-*` models count as Gemini, `claude-*` / `gpt-*` as Partner |
 
-**Bars.** Each bar shows % remaining, turning amber at 35% and red at 15%. The tick on each 7-day bar marks how much of the week is left: a bar past the tick has room to spare. **Today's Tank** blends all four weekly pools (weights in `daily_tank_weights`) into one daily allowance.
+**Bars.** Each bar shows % remaining, turning amber at 35% and red at 15%. The tick on each 7-day bar marks how much of the week is left: a bar past the tick has room to spare. **Today's Tank** blends the weekly pools shown (weights in `daily_tank_weights`) into one daily allowance.
 
 **Accuracy.** Codex uses exact server-reported usage from session logs. Antigravity reads live account-wide quota via `agy usage --json` (falling back to local transcripts if unavailable); **Antigravity (Partner)** is hidden by default and can be toggled on under `⚙` → **Show Antigravity Partner**. Claude Code reads live account-wide usage from Anthropic using Claude Code's saved login (read only, never refreshed; set `live_claude` to `false` in `data/config.json` to turn it off). If that fails, it is estimated from weighted tokens against ceilings in the same file (use `⚙` → **Calibrate** from `/usage`) and automatically snaps to `0%` with the exact reset time whenever a rate-limit rejection (`quotaLimits`) is logged. Reset windows follow `reset_anchors`, `weekly_fixed` and optional `daily_5h_triggers` in the same file.
+
+**Missing or unknown tools.** The overlay hides a tool that isn't installed. One whose usage isn't known shows `—` with the reason: **Sign in** (no saved Claude Code or Codex login), **Not used yet**, or **Unavailable**. Numbers estimated from logs are marked **est.** Only known usage counts in the tray tooltip, advice, Today's Tank and automatic worker choice.
 
 **Advisor (`✦`).** A local, zero-token hint for which provider to **Use first** and how to **Split**, preferring Claude Code while it's healthy.
 
@@ -67,7 +69,7 @@ Click **Queue** in the overlay header. Pick a project folder, worker, mode, opti
 | After task succeeds | When the given task ID succeeds |
 | After chat finishes | When a selected running chat ends its turn (doesn't check that the work succeeded) |
 
-**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (0% by default). If a worker's quota is unknown, the task is tried anyway. The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 10 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
+**Rules.** A task starts only when both 5h and 7d remaining exceed the **Quota reserves** (0% by default). If a named worker's quota is unknown, the task is tried anyway; **Auto** only picks workers with known quota. The queue checks every 30 seconds, runs one task at a time (oldest first), and stops a run after 10 hours. Keep the PC awake and the tracker running (tray is fine). **Pause queue** blocks new launches, **Cancel task** stops a task and its repeats, and **Reschedule…** copies a past task into a new draft. Quitting stops the current run.
 
 **Status.** The line under the window title and each task row say what the queue is doing or why a task is waiting. Windows notifications announce when a task starts, succeeds, fails, or is due but can't start.
 
@@ -125,6 +127,7 @@ powershell -ExecutionPolicy Bypass -File .\install_task_scheduler.ps1   # option
 | `main.py` | Entry point and `--sync` / `--summary` CLI |
 | `overlay.py`, `ui_theme.py`, `tray.py` | HUD, shared styling, tray icon |
 | `parsers.py`, `db.py` | Log parsing and SQLite / reset-window math |
+| `providers.py` | Which tools are installed and signed in, and their known quota |
 | `advisor.py` | Use-first advice and Today's Tank |
 | `claude_status.py` | Completion alerts, chimes, focus matching |
 | `task_queue.py`, `queue_service.py`, `queue_runner.py`, `queue_window.py` | Queue store, inbox, worker runs, window |

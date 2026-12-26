@@ -59,7 +59,7 @@ def select_worker(worker: str, pools: dict, five: int, weekly: int, now: int) ->
         if (pool.get("rem_5h") or 0) > five and (pool.get("rem_7d") or 0) > weekly
     }
     if not eligible:
-        return next((k for k, pool in candidates.items() if not _quota_known(pool)), None)
+        return None
     if len(eligible) < 2:
         return next(iter(eligible))
     return compute_advice(eligible, now, preferred="claude")["top_worker"]
@@ -97,7 +97,7 @@ def waiting_reason(
         choice = select_worker("auto", pools, five, weekly, now)
         if choice:
             return "ready", f"Starting within 30 seconds, probably with {choice.capitalize()}"
-        return "quota", "No installed worker has quota above both reserves"
+        return "quota", "No installed worker is known to have quota above both reserves"
     name = task["worker"].capitalize()
     pool = pools.get(task["worker"], {})
     if not _quota_known(pool):

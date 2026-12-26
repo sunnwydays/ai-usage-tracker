@@ -117,14 +117,14 @@ class QueueServiceTests(unittest.TestCase):
         limits["secondary_resets_at"] = 2
         self.assertIn("rem_5h", worker_pools(advice, limits)["codex"])
 
-    def test_unknown_quota_is_tried_but_known_empty_quota_waits(self):
+    def test_unknown_quota_is_tried_only_by_name_and_empty_quota_waits(self):
         from task_queue import select_worker
 
         self.assertEqual(self.queue.settings(), {"paused": False, "five": 0, "weekly": 0})
         empty, unknown = {"rem_5h": 0, "rem_7d": 50}, {"installed": True}
         self.assertEqual(select_worker("codex", {"codex": unknown}, 0, 0, 1), "codex")
         self.assertIsNone(select_worker("codex", {"codex": empty}, 0, 0, 1))
-        self.assertEqual(select_worker("auto", {"claude": empty, "codex": unknown}, 0, 0, 1), "codex")
+        self.assertIsNone(select_worker("auto", {"claude": empty, "codex": unknown}, 0, 0, 1))
         self.assertEqual(select_worker("auto", {**self.pools, "codex": unknown}, 0, 0, 1), "claude")
 
     def test_minimized_overlay_queues_and_dispatches_only_after_clean_sync(self):
@@ -140,8 +140,11 @@ class QueueServiceTests(unittest.TestCase):
             patch("queue_service.worker_binary", side_effect=lambda name: name == "claude"),
             patch("queue_service.run_task", return_value=("done", "Review finished")) as run,
         ):
+            db = UsageDB(self.root / "usage.db")
+            db.upsert_rate_limit({"provider": "claude_live", "captured_at": int(time.time()),
+                                  "primary_used_pct": 10, "secondary_used_pct": 10})
             app = UsageOverlayApp(
-                UsageDB(self.root / "usage.db"), copy.deepcopy(DEFAULT_CONFIG),
+                db, copy.deepcopy(DEFAULT_CONFIG),
                 start_minimized=True, claude_status_dir=self.root / "status",
                 dismissed_path=self.root / "dismissed.json", queue_service=self.service,
             )

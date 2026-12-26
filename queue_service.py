@@ -15,13 +15,11 @@ from task_queue import BLOCKED, TaskQueue, waiting_reason
 
 
 def worker_pools(advice: dict, codex_limits: dict | None) -> dict:
-    pools = {"claude": advice["claude_code"], "gemini": advice["antigravity_gemini"]}
-    # The overlay's 100% placeholder is not evidence of available Codex quota, so leave it unknown.
-    pools["codex"] = {}
+    pools = {"claude": advice.get("claude_code", {}), "gemini": advice.get("antigravity_gemini", {}), "codex": {}}
     if codex_limits and all(codex_limits.get(k) is not None for k in (
         "primary_used_pct", "secondary_used_pct", "primary_resets_at", "secondary_resets_at"
     )):
-        pools["codex"] = advice["codex"]
+        pools["codex"] = advice.get("codex", {})
     return {name: dict(pool, installed=bool(worker_binary(name))) for name, pool in pools.items()}
 
 
