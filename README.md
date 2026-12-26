@@ -38,7 +38,7 @@ Built on Python 3.12 (`tkinter`, `sqlite3`, `ctypes`), `Pillow` and `customtkint
 
 **Advisor (`✦`).** A local, zero-token hint for which provider to **Use first** and how to **Split**, preferring Claude Code while it's healthy.
 
-**Alerts.** Hooks (`~/.claude/hooks/claude-notify.mjs`) write per-session status that the overlay shows as `✓ DONE`, `! INPUT` or `● Working` pills, with chat titles and a distinct Windows chime per provider. Click an alert to focus that window and dismiss it; `✕` dismisses without switching. Alerts also clear on a follow-up prompt or after 30 minutes (`notify_ttl_minutes`), and optionally on window focus (off by default). Headless and subagent runs are ignored. When the overlay is closed, the hooks play the chime themselves.
+**Alerts.** Hooks (`~/.claude/hooks/claude-notify.mjs`) write per-session status that the overlay shows as `✓ DONE`, `! INPUT` or `● Working` pills, with chat titles and a distinct Windows chime per provider. Click an alert to focus that window and dismiss it; `✕` dismisses without switching. Alerts also clear on a follow-up prompt or on their own: done after 1 minute (`notify_done_minutes`), needs input after 30, and optionally on window focus (off by default). Headless and subagent runs are ignored. When the overlay is closed, the hooks play the chime themselves.
 
 **Controls.**
 - `⧉` overlay ↔ normal window · `📌` always on top · `⚙` settings · `▾` collapse · `✕` hide to tray (`Esc` too)

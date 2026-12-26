@@ -697,18 +697,18 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
                     del app
                     gc.collect()
 
-    def test_30_min_ttl_and_focus_matching_helpers(self) -> None:
+    def test_alert_ttl_and_focus_matching_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             status_dir = Path(tmp)
             now = 1_800_000_000.0
             now_ms = int(now * 1000)
 
             (status_dir / "fresh.json").write_text(
-                json.dumps({"session_id": "fresh", "project": "p1", "status": "done", "updated_at_ms": now_ms - 29 * 60 * 1000}),
+                json.dumps({"session_id": "fresh", "project": "p1", "status": "needs_input", "updated_at_ms": now_ms - 29 * 60 * 1000}),
                 encoding="utf-8",
             )
             (status_dir / "expired.json").write_text(
-                json.dumps({"session_id": "expired", "project": "p2", "status": "done", "updated_at_ms": now_ms - 31 * 60 * 1000}),
+                json.dumps({"session_id": "expired", "project": "p2", "status": "done", "updated_at_ms": now_ms - 61 * 1000}),
                 encoding="utf-8",
             )
             sessions = read_claude_sessions(status_dir, now_ts=now)

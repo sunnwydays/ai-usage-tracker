@@ -517,8 +517,9 @@ def _filter_and_enrich_ag_sessions(
 def read_claude_sessions(
     status_dir: Path | None = None,
     now_ts: float | None = None,
-    done_ttl_sec: int = 30 * 60,
+    done_ttl_sec: int = 60,
     working_ttl_sec: int = 2 * 3600,
+    needs_input_ttl_sec: int = 30 * 60,
     ag_db_paths: list[Path] | tuple[Path, ...] | None = None,
     claude_projects_dir: Path | None = None,
     codex_dir: Path | None = None,
@@ -563,7 +564,7 @@ def read_claude_sessions(
         except (TypeError, ValueError):
             continue
 
-        ttl_sec = working_ttl_sec if status == "working" else done_ttl_sec
+        ttl_sec = {"working": working_ttl_sec, "needs_input": needs_input_ttl_sec}.get(status, done_ttl_sec)
         if (now_ms - updated_at_ms) > ttl_sec * 1000:
             continue
 

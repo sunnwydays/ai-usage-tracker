@@ -1062,7 +1062,7 @@ class UsageOverlayApp:
 
     def _poll_claude_status(self, initial: bool = False) -> None:
         now_ts = time.time()
-        done_ttl_sec = max(60, int(self.cfg.get("notify_ttl_minutes", 30)) * 60)
+        done_ttl_sec = max(60, int(self.cfg.get("notify_done_minutes", 1)) * 60)
         sessions = read_claude_sessions(
             self._claude_status_dir,
             now_ts=now_ts,
@@ -1078,7 +1078,7 @@ class UsageOverlayApp:
             if initial:
                 # Recover a retained Stop from downtime without reviving expired alerts.
                 sessions = [s for s in sessions if s["status"] == "working"
-                            or s["updated_at_ms"] >= (now_ts - done_ttl_sec) * 1000]
+                            or s["updated_at_ms"] >= (now_ts - (done_ttl_sec if s["status"] == "done" else 30 * 60)) * 1000]
             self._chat_sessions = sessions
 
         auto_dismiss_focus = bool(self.cfg.get("notify_auto_dismiss_on_focus", False))

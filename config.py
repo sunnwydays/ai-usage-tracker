@@ -119,7 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "collapsed": False,
     "notify_sound": True,
     "notify_on_needs_input": True,
-    "notify_ttl_minutes": 30,
+    "notify_done_minutes": 1,
     "notify_auto_dismiss_on_focus": False,
     "opacity": 0.95,
     "default_window": "5h",
