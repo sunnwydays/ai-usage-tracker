@@ -5,6 +5,9 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -39,9 +42,10 @@ def parse_iso_ts(val: Any) -> int | None:
     return None
 
 
-def parse_claude_jsonl(path: Path) -> list[dict[str, Any]]:
-    """Parse a Claude Code session/subagent JSONL file, deduplicating streaming chunks by message.id."""
+def parse_claude_jsonl_with_limits(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Parse a Claude Code session/subagent JSONL file for usage events and rejected quotaLimits."""
     deduped: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+    rejected: dict[str, tuple[int, int, dict[str, Any]]] = {}
     fallback_session = path.stem
 
     with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -56,6 +60,17 @@ def parse_claude_jsonl(path: Path) -> list[dict[str, Any]]:
             if not isinstance(d, dict):
                 continue
 
+            ts = parse_iso_ts(d.get("timestamp"))
+            ql = d.get("quotaLimits")
+            if isinstance(ql, dict) and ql.get("status") == "rejected" and ql.get("resetsAt"):
+                r_ts = parse_iso_ts(ql.get("resetsAt"))
+                r_type = str(ql.get("rateLimitType") or "").strip().lower()
+                if r_ts is not None and r_type in ("five_hour", "seven_day"):
+                    logged_ts = ts or 0
+                    prev_rej = rejected.get(r_type)
+                    if prev_rej is None or r_ts > prev_rej[0] or (r_ts == prev_rej[0] and logged_ts >= prev_rej[1]):
+                        rejected[r_type] = (r_ts, logged_ts, ql)
+
             msg = d.get("message")
             if not isinstance(msg, dict):
                 continue
@@ -63,7 +78,6 @@ def parse_claude_jsonl(path: Path) -> list[dict[str, Any]]:
             if not isinstance(usage, dict):
                 continue
 
-            ts = parse_iso_ts(d.get("timestamp"))
             if ts is None:
                 continue
 
@@ -105,7 +119,29 @@ def parse_claude_jsonl(path: Path) -> list[dict[str, Any]]:
             if prev is None or rank >= prev[0]:
                 deduped[dedup_key] = (rank, event)
 
-    return [entry[1] for entry in deduped.values()]
+    rl_snap: dict[str, Any] | None = None
+    if rejected:
+        five = rejected.get("five_hour")
+        seven = rejected.get("seven_day")
+        latest_ts = max(v[1] for v in rejected.values())
+        rl_snap = {
+            "provider": "claude_code",
+            "captured_at": latest_ts,
+            "primary_used_pct": 100.0 if five else None,
+            "primary_window_min": 300 if five else None,
+            "primary_resets_at": five[0] if five else None,
+            "secondary_used_pct": 100.0 if seven else None,
+            "secondary_window_min": 10080 if seven else None,
+            "secondary_resets_at": seven[0] if seven else None,
+            "raw_json": {k: v[2] for k, v in rejected.items()},
+        }
+
+    return [entry[1] for entry in deduped.values()], rl_snap
+
+
+def parse_claude_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Parse a Claude Code session/subagent JSONL file, deduplicating streaming chunks by message.id."""
+    return parse_claude_jsonl_with_limits(path)[0]
 
 
 def parse_codex_jsonl(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -355,7 +391,113 @@ def _gather_sources(cfg: dict[str, Any]) -> list[tuple[str, Path]]:
     return targets
 
 
-def sync_all(db: UsageDB, cfg: dict[str, Any], force: bool = False) -> dict[str, Any]:
+def _find_agy_bin(agy_bin: str | Path | None = None) -> str | None:
+    """Locate agy.exe from arg, AGY_BIN env var, PATH, or %USERPROFILE%\\.gemini\\bin."""
+    if agy_bin:
+        p = Path(agy_bin)
+        return str(p) if p.is_file() else None
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin:
+        p = Path(os.path.expandvars(os.path.expanduser(env_bin)))
+        if p.is_file():
+            return str(p)
+    on_path = shutil.which("agy")
+    if on_path:
+        return on_path
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    candidate = home / ".gemini" / "bin" / "agy.exe"
+    return str(candidate) if candidate.is_file() else None
+
+
+def fetch_antigravity_rate_limits(
+    agy_bin: str | Path | None = None,
+    now_ts: int | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch live account-wide Antigravity quota snapshots via `agy usage --json`."""
+    bin_path = _find_agy_bin(agy_bin)
+    if not bin_path:
+        return []
+    try:
+        res = subprocess.run(
+            [bin_path, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=12,
+            creationflags=0x08000000 if sys.platform == "win32" else 0,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        payload = json.loads(res.stdout)
+        groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return []
+
+    now = int(time.time() if now_ts is None else now_ts)
+    snapshots: list[dict[str, Any]] = []
+
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        name = str(g.get("name") or "").lower()
+        buckets = g.get("buckets") or []
+        bucket_ids = [str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict)]
+
+        if "gemini" in name or any(bid.startswith("gemini-") for bid in bucket_ids):
+            provider = "antigravity_gemini"
+        elif "claude" in name or "gpt" in name or any(bid.startswith("3p-") for bid in bucket_ids):
+            provider = "antigravity_partner"
+        else:
+            continue
+
+        snap: dict[str, Any] = {
+            "provider": provider,
+            "captured_at": now,
+            "primary_used_pct": None,
+            "primary_window_min": None,
+            "primary_resets_at": None,
+            "secondary_used_pct": None,
+            "secondary_window_min": None,
+            "secondary_resets_at": None,
+            "raw_json": g,
+        }
+        has_bucket = False
+        for b in buckets:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                continue
+            used_pct = round(max(0.0, min(100.0, (1.0 - float(frac)) * 100.0)), 2)
+            resets_at = parse_iso_ts(b.get("reset_time"))
+            bid = str(b.get("id") or "").lower()
+            window = str(b.get("window") or "").lower()
+            if window == "5h" or "5h" in bid:
+                snap["primary_used_pct"] = used_pct
+                snap["primary_window_min"] = 300
+                snap["primary_resets_at"] = resets_at
+                has_bucket = True
+            elif window in ("weekly", "7d") or "weekly" in bid:
+                snap["secondary_used_pct"] = used_pct
+                snap["secondary_window_min"] = 10080
+                snap["secondary_resets_at"] = resets_at
+                has_bucket = True
+
+        if has_bucket:
+            snapshots.append(snap)
+
+    return snapshots
+
+
+def sync_all(
+    db: UsageDB,
+    cfg: dict[str, Any],
+    force: bool = False,
+    *,
+    fetch_live_ag: bool | None = None,
+) -> dict[str, Any]:
     """Incrementally scan all configured log sources and persist new/updated events."""
     targets = _gather_sources(cfg)
     existing_states = {} if force else db.get_all_file_states()
@@ -381,9 +523,10 @@ def sync_all(db: UsageDB, cfg: dict[str, Any], force: bool = False) -> dict[str,
                 continue
 
         try:
+            merge_rl = False
             if source == "claude":
-                events = parse_claude_jsonl(path)
-                rl = None
+                events, rl = parse_claude_jsonl_with_limits(path)
+                merge_rl = True
             elif source == "codex":
                 events, rl = parse_codex_jsonl(path)
             elif source == "antigravity":
@@ -395,7 +538,7 @@ def sync_all(db: UsageDB, cfg: dict[str, Any], force: bool = False) -> dict[str,
             if events:
                 events_upserted += db.upsert_events(events)
             if rl is not None:
-                db.upsert_rate_limit(rl)
+                db.upsert_rate_limit(rl, merge_windows=merge_rl)
 
             db.upsert_file_state(path_str, source, st.st_mtime, st.st_size, scanned_at=now_ts)
             files_parsed += 1
@@ -403,6 +546,15 @@ def sync_all(db: UsageDB, cfg: dict[str, Any], force: bool = False) -> dict[str,
             errors.append(f"{path_str}: {exc}")
         except Exception as exc:
             errors.append(f"{path_str}: {type(exc).__name__}: {exc}")
+
+    should_fetch_ag = (
+        fetch_live_ag
+        if fetch_live_ag is not None
+        else (bool(cfg.get("live_antigravity", True)) and os.environ.get("AI_TRACKER_NO_LIVE_AG") != "1")
+    )
+    if should_fetch_ag:
+        for snap in fetch_antigravity_rate_limits(now_ts=now_ts):
+            db.upsert_rate_limit(snap)
 
     return {
         "files_checked": files_checked,

@@ -45,7 +45,7 @@ from config import (
     save_config,
     set_startup_enabled,
 )
-from db import UsageDB
+from db import UsageDB, resolve_pool_remaining
 from parsers import sync_all
 from tray import Win32TrayIcon, ensure_tray_icon_file
 import ui_theme as ui
@@ -249,6 +249,7 @@ class UsageOverlayApp:
         self._visible = not start_minimized
         self._collapsed = bool(cfg.get("collapsed", False))
         self._advisor_open = bool(cfg.get("show_advisor", False))
+        self._show_ag_partner = bool(cfg.get("show_antigravity_partner", False))
         self._settings_open = False
         self._sync_in_progress = False
         self._last_synced_at: int | None = None
@@ -395,6 +396,7 @@ class UsageOverlayApp:
 
         self.claude_status_pill = self._cards["claude_code"]["status_pill"]
         self.claude_alerts_frame = self._cards["claude_code"]["alerts_frame"]
+        self._apply_ag_partner_visibility()
 
         # Collapsible Usage Advisor card (toggled by ✦)
         self.advisor_frame = ui.panel(self.main_col)
@@ -561,7 +563,8 @@ class UsageOverlayApp:
         top_row = tk.Frame(body, bg=BG_CARD)
         top_row.pack(fill="x", pady=(0, 2))
 
-        tk.Label(top_row, text=title, font=(FONT_FAMILY, 9, "bold"), fg=FG_TEXT, bg=BG_CARD).pack(side="left")
+        title_lbl = tk.Label(top_row, text=title, font=(FONT_FAMILY, 9, "bold"), fg=FG_TEXT, bg=BG_CARD)
+        title_lbl.pack(side="left")
 
         bar_5h, val_5h = self._make_bar_row(body, "5h")
         bar_7d, val_7d = self._make_bar_row(body, "7d")
@@ -571,6 +574,7 @@ class UsageOverlayApp:
             "stripe": stripe,
             "body": body,
             "top_row": top_row,
+            "title_lbl": title_lbl,
             "bar_5h": bar_5h,
             "val_5h": val_5h,
             "bar_7d": bar_7d,
@@ -591,6 +595,11 @@ class UsageOverlayApp:
         self.advisor_var = tk.BooleanVar(value=self._advisor_open)
         ui.checkbox(usage_row, "Show Use First advisor", self.advisor_var, self.toggle_advisor).pack(side="left")
         small_btn(usage_row, "↻ Refresh", self.trigger_sync).pack(side="right")
+
+        partner_row = ui.plain_frame(pad)
+        partner_row.pack(fill="x", pady=(6, 0))
+        self.ag_partner_var = tk.BooleanVar(value=self._show_ag_partner)
+        ui.checkbox(partner_row, "Show Antigravity Partner", self.ag_partner_var, self.toggle_antigravity_partner).pack(side="left")
 
         # Opacity row
         op_row = ui.plain_frame(pad)
@@ -883,54 +892,62 @@ class UsageOverlayApp:
         data = self.db.query_dual_window_usage(reset_anchors=self.cfg.get("reset_anchors"))
         now_ts = data["now_ts"]
         providers = data["providers"]
+        rate_limits = data.get("rate_limits") or {}
         limits = self.cfg.get("limits") or DEFAULT_LIMITS
         calibrated = self.cfg.get("calibrated") or {}
 
-        tip_parts: list[str] = []
+        tip_parts: dict[str, str] = {}
         advice_pools: dict[str, dict[str, Any]] = {}
 
-        # Estimated / calibrated pools: Claude Code, Antigravity Gemini, Antigravity Partner
+        ag_short = "AG Gemini" if self._show_ag_partner else "Antigravity"
+        ag_label = "Antigravity (Gemini)" if self._show_ag_partner else "Antigravity"
         for key, short_name, full_label in (
             ("claude_code", "Claude", "Claude Code"),
-            ("antigravity_gemini", "AG Gemini", "Antigravity (Gemini)"),
+            ("antigravity_gemini", ag_short, ag_label),
             ("antigravity_partner", "AG Partner", "Antigravity (Partner)"),
         ):
             st = providers[key]
             card = self._cards[key]
             lim = limits.get(key) or DEFAULT_LIMITS[key]
-            lim_5h = max(1.0, float(lim.get("5h") or DEFAULT_LIMITS[key]["5h"]))
-            lim_7d = max(1.0, float(lim.get("7d") or DEFAULT_LIMITS[key]["7d"]))
+            res = resolve_pool_remaining(
+                key,
+                st,
+                lim,
+                rate_limits,
+                now_ts,
+                calibrated=bool(calibrated.get(key)),
+            )
+            rem_5h = res["rem_5h"]
+            rem_7d = res["rem_7d"]
+            resets_5h_at = res["resets_5h_at"]
+            resets_7d_at = res["resets_7d_at"]
 
-            used_5h = min(100.0, (st["w_5h"] / lim_5h) * 100.0)
-            used_7d = min(100.0, (st["w_7d"] / lim_7d) * 100.0)
-            rem_5h = max(0.0, min(100.0, 100.0 - used_5h))
-            rem_7d = max(0.0, min(100.0, 100.0 - used_7d))
-
-            week_left_pct = compute_week_left_pct(st["resets_7d_at"], now_ts)
+            week_left_pct = compute_week_left_pct(resets_7d_at, now_ts)
             self._set_bar(card["bar_5h"], rem_5h, card["accent"])
             self._set_bar(card["bar_7d"], rem_7d, card["accent"], tick_pct=week_left_pct)
 
-            if st["w_5h"] > 0.0 and st["resets_5h_at"] is not None:
-                rst_5h = fmt_countdown(int(st["resets_5h_at"]), now_ts)
+            if resets_5h_at is not None and (rem_5h < 100.0 or st["w_5h"] > 0.0):
+                rst_5h = fmt_countdown(int(resets_5h_at), now_ts)
                 card["val_5h"].configure(text=f"{rem_5h:.0f}% · {rst_5h}")
             else:
-                card["val_5h"].configure(text="100%")
+                card["val_5h"].configure(text=f"{rem_5h:.0f}%")
 
-            if st["w_7d"] > 0.0 and st["resets_7d_at"] is not None:
-                rst_7d = fmt_countdown(int(st["resets_7d_at"]), now_ts)
+            if resets_7d_at is not None and (rem_7d < 100.0 or st["w_7d"] > 0.0):
+                rst_7d = fmt_countdown(int(resets_7d_at), now_ts)
                 card["val_7d"].configure(text=f"{rem_7d:.0f}% · {rst_7d}")
             else:
-                card["val_7d"].configure(text="100%")
+                card["val_7d"].configure(text=f"{rem_7d:.0f}%")
 
-            tip_parts.append(f"{short_name.replace(' ', '-')} {rem_5h:.0f}%/{rem_7d:.0f}%")
-            advice_pools[key] = {
-                "label": full_label,
-                "short": short_name,
-                "rem_5h": rem_5h,
-                "rem_7d": rem_7d,
-                "resets_5h_at": st["resets_5h_at"],
-                "resets_7d_at": st["resets_7d_at"],
-            }
+            if key != "antigravity_partner" or self._show_ag_partner:
+                tip_parts[key] = f"{short_name.replace(' ', '-')} {rem_5h:.0f}%/{rem_7d:.0f}%"
+                advice_pools[key] = {
+                    "label": full_label,
+                    "short": short_name,
+                    "rem_5h": rem_5h,
+                    "rem_7d": rem_7d,
+                    "resets_5h_at": resets_5h_at,
+                    "resets_7d_at": resets_7d_at,
+                }
 
         # Codex (official live server percentages -> % remaining)
         cc = self._cards["codex"]
@@ -1005,7 +1022,10 @@ class UsageOverlayApp:
 
         self._update_status_dot()
 
-        self._base_tray_tip = f"AI Left (5h/7d): {tip_parts[0]} | {codex_tip} | {tip_parts[1]} | {tip_parts[2]}"
+        ordered_tips = [tip_parts["claude_code"], codex_tip, tip_parts["antigravity_gemini"]]
+        if self._show_ag_partner and "antigravity_partner" in tip_parts:
+            ordered_tips.append(tip_parts["antigravity_partner"])
+        self._base_tray_tip = "AI Left (5h/7d): " + " | ".join(ordered_tips)
         self._update_tray_tooltip()
 
         if self._visible:
@@ -1577,6 +1597,29 @@ class UsageOverlayApp:
 
     def toggle_collapse(self) -> None:
         self._set_collapsed(not self._collapsed)
+        self._reposition_if_docked()
+
+    def _apply_ag_partner_visibility(self) -> None:
+        ag_card = self._cards.get("antigravity_gemini")
+        if ag_card and "title_lbl" in ag_card:
+            ag_card["title_lbl"].configure(
+                text="Antigravity (Gemini)" if self._show_ag_partner else "Antigravity"
+            )
+        partner_card = self._cards.get("antigravity_partner")
+        if partner_card:
+            if self._show_ag_partner:
+                partner_card["outer"].pack(fill="x", pady=(0, 7))
+            else:
+                partner_card["outer"].pack_forget()
+
+    def toggle_antigravity_partner(self) -> None:
+        self._show_ag_partner = not self._show_ag_partner
+        self.cfg["show_antigravity_partner"] = self._show_ag_partner
+        if hasattr(self, "ag_partner_var"):
+            self.ag_partner_var.set(self._show_ag_partner)
+        save_config(self.cfg)
+        self._apply_ag_partner_visibility()
+        self.refresh_view()
         self._reposition_if_docked()
 
     def toggle_advisor(self) -> None:

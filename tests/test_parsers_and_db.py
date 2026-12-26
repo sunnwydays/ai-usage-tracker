@@ -650,5 +650,166 @@ class TestParsersAndDB(unittest.TestCase):
         self.assertEqual(t7["status"], "healthy")
 
 
+    def test_claude_quota_limits_snap_and_merge(self) -> None:
+        from db import resolve_pool_remaining
+        from parsers import parse_claude_jsonl_with_limits
+
+        now = 1_800_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            f1 = base / "s1.jsonl"
+            f2 = base / "s2.jsonl"
+            f1.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "sessionId": "s1",
+                                "timestamp": _iso(now - 600),
+                                "message": {
+                                    "id": "m1",
+                                    "model": "claude-sonnet-5-6",
+                                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                                },
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "timestamp": _iso(now - 300),
+                                "quotaLimits": {
+                                    "status": "rejected",
+                                    "rateLimitType": "five_hour",
+                                    "resetsAt": now + 3600,
+                                },
+                            }
+                        ),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            f2.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": _iso(now - 200),
+                        "quotaLimits": {
+                            "status": "rejected",
+                            "rateLimitType": "seven_day",
+                            "resetsAt": now + 86400,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ev1, rl1 = parse_claude_jsonl_with_limits(f1)
+            self.assertEqual(len(ev1), 1)
+            self.assertIsNotNone(rl1)
+            self.assertEqual(rl1["primary_used_pct"], 100.0)
+            self.assertIsNone(rl1["secondary_resets_at"])
+
+            _, rl2 = parse_claude_jsonl_with_limits(f2)
+            self.assertIsNotNone(rl2)
+            self.assertIsNone(rl2["primary_resets_at"])
+            self.assertEqual(rl2["secondary_used_pct"], 100.0)
+
+            db = UsageDB(base / "usage.db")
+            db.upsert_rate_limit(rl1, merge_windows=True)
+            db.upsert_rate_limit(rl2, merge_windows=True)
+            dual = db.query_dual_window_usage(now_ts=now)
+            st = {"w_5h": 100.0, "resets_5h_at": now + 100, "w_7d": 100.0, "resets_7d_at": now + 200}
+            lim = {"5h": 10_000.0, "7d": 100_000.0}
+
+            active = resolve_pool_remaining("claude_code", st, lim, dual["rate_limits"], now, calibrated=True)
+            self.assertEqual(active["rem_5h"], 0.0)
+            self.assertEqual(active["resets_5h_at"], now + 3600)
+            self.assertEqual(active["rem_7d"], 0.0)
+            self.assertEqual(active["resets_7d_at"], now + 86400)
+            self.assertEqual(active["tag"], "Cal.")
+
+            after = db.query_dual_window_usage(now_ts=now + 4000)
+            expired = resolve_pool_remaining("claude_code", st, lim, after["rate_limits"], now + 4000, calibrated=True)
+            self.assertGreater(expired["rem_5h"], 90.0)
+            self.assertEqual(expired["rem_7d"], 0.0)
+
+    def test_fetch_antigravity_live_rate_limits(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from db import resolve_pool_remaining
+        from parsers import fetch_antigravity_rate_limits
+
+        fake_json = json.dumps(
+            {
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.62, "reset_time": "2026-12-27T22:00:00Z"},
+                                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.47, "reset_time": "2026-12-26T07:00:00Z"},
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9},
+                                ],
+                            },
+                        ]
+                    },
+                }
+            }
+        )
+        fake_proc = MagicMock(returncode=0, stdout=fake_json)
+        with patch("parsers._find_agy_bin", return_value="agy.exe"), patch("parsers.subprocess.run", return_value=fake_proc):
+            snaps = fetch_antigravity_rate_limits(now_ts=1_798_260_000)
+
+        self.assertEqual(len(snaps), 2)
+        by_prov = {s["provider"]: s for s in snaps}
+        self.assertAlmostEqual(by_prov["antigravity_gemini"]["primary_used_pct"], 53.0, places=2)
+        self.assertAlmostEqual(by_prov["antigravity_gemini"]["secondary_used_pct"], 38.0, places=2)
+        self.assertAlmostEqual(by_prov["antigravity_partner"]["primary_used_pct"], 10.0, places=2)
+        self.assertAlmostEqual(by_prov["antigravity_partner"]["secondary_used_pct"], 0.0, places=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = UsageDB(Path(tmp) / "usage.db")
+            for s in snaps:
+                db.upsert_rate_limit(s)
+            dual = db.query_dual_window_usage(now_ts=1_798_260_000)
+            st = {"w_5h": 1.0, "resets_5h_at": None, "w_7d": 1.0, "resets_7d_at": None}
+            lim = {"5h": 1_000_000.0, "7d": 10_000_000.0}
+            res = resolve_pool_remaining("antigravity_gemini", st, lim, dual["rate_limits"], 1_798_260_000)
+            self.assertEqual(res["tag"], "Live")
+            self.assertAlmostEqual(res["rem_5h"], 47.0, places=2)
+            self.assertAlmostEqual(res["rem_7d"], 62.0, places=2)
+
+    def test_ag_partner_hidden_by_default_and_toggles(self) -> None:
+        from unittest.mock import patch
+        from config import DEFAULT_CONFIG
+        from overlay import UsageOverlayApp
+
+        self.assertIs(DEFAULT_CONFIG["show_antigravity_partner"], False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = UsageDB(Path(tmp) / "usage.db")
+            cfg = dict(DEFAULT_CONFIG)
+            cfg["roots"] = {"claude_projects": str(Path(tmp) / "c"), "codex_sessions": str(Path(tmp) / "x"), "antigravity_brains": []}
+            with patch("overlay.save_config"), patch("overlay.write_overlay_presence"):
+                app = UsageOverlayApp(db=db, cfg=cfg, start_minimized=True, claude_status_dir=Path(tmp) / "s")
+                try:
+                    self.assertEqual(app._cards["antigravity_gemini"]["title_lbl"].cget("text"), "Antigravity")
+                    self.assertEqual(app._cards["antigravity_partner"]["outer"].winfo_manager(), "")
+                    app.toggle_antigravity_partner()
+                    self.assertIs(app._show_ag_partner, True)
+                    self.assertEqual(app._cards["antigravity_gemini"]["title_lbl"].cget("text"), "Antigravity (Gemini)")
+                    self.assertEqual(app._cards["antigravity_partner"]["outer"].winfo_manager(), "pack")
+                finally:
+                    app.root.destroy()
+
+
 if __name__ == "__main__":
     unittest.main()

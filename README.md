@@ -2,7 +2,7 @@
 
 A Windows 10/11 toolkit with three parts:
 
-1. **Usage overlay** — a taskbar HUD showing 5-hour / 7-day % remaining for **Claude Code**, **Codex**, **Antigravity (Gemini)** and **Antigravity (Partner)**, a daily budget strip, and live **Done / Needs Input** alerts with chimes.
+1. **Usage overlay** — a taskbar HUD showing 5-hour / 7-day % remaining for **Claude Code**, **Codex**, and **Antigravity** (plus an optional **Antigravity (Partner)** card toggled off by default in `⚙`), a daily budget strip, and live **Done / Needs Input** alerts with chimes.
 2. **Task queue** — runs prompts unattended on Claude, Codex or Gemini when quota, a reset, a time or another task allows.
 3. **Router (`delegate.py`)** — lets Claude Code check headroom and hand tasks to Codex or Antigravity, with shared plans and handoffs.
 
@@ -34,7 +34,7 @@ Built on Python 3.12 (`tkinter`, `sqlite3`, `ctypes`), `Pillow` and `customtkint
 
 **Bars.** Each bar shows % remaining, turning amber at 35% and red at 15%. The tick on each 7-day bar marks how much of the week is left: a bar past the tick has room to spare. **Today's Tank** blends all four weekly pools (weights in `daily_tank_weights`) into one daily allowance.
 
-**Accuracy.** Codex uses exact server-reported usage. Claude Code and Antigravity are estimated from weighted tokens against ceilings in `data/config.json`; use `⚙` → **Calibrate** to correct them from Claude `/usage` or Antigravity **View Usage**. Reset windows follow `reset_anchors`, `weekly_fixed` and optional `daily_5h_triggers` in the same file.
+**Accuracy.** Codex uses exact server-reported usage from session logs. Antigravity reads live account-wide quota via `agy usage --json` (falling back to local transcripts if unavailable); **Antigravity (Partner)** is hidden by default and can be toggled on under `⚙` → **Show Antigravity Partner**. Claude Code is estimated from weighted tokens against ceilings in `data/config.json` (use `⚙` → **Calibrate** from `/usage`) and automatically snaps to `0%` with the exact reset time whenever a rate-limit rejection (`quotaLimits`) is logged. Reset windows follow `reset_anchors`, `weekly_fixed` and optional `daily_5h_triggers` in the same file.
 
 **Advisor (`✦`).** A local, zero-token hint for which provider to **Use first** and how to **Split**, preferring Claude Code while it's healthy.
 

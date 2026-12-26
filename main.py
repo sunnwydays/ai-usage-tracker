@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from config import DB_PATH, DEFAULT_LIMITS, load_config
-from db import UsageDB
+from db import UsageDB, resolve_pool_remaining
 from parsers import sync_all
 
 ERROR_ALREADY_EXISTS = 183
@@ -63,23 +63,33 @@ def _print_summary(db: UsageDB, cfg: dict | None = None) -> None:
     dual = db.query_dual_window_usage(reset_anchors=cfg.get("reset_anchors"))
     now_ts = dual["now_ts"]
     providers = dual["providers"]
+    rate_limits = dual.get("rate_limits") or {}
     limits = cfg.get("limits") or DEFAULT_LIMITS
     calibrated = cfg.get("calibrated") or {}
+    show_partner = bool(cfg.get("show_antigravity_partner", False))
+
+    rows = [
+        ("claude_code", "Claude Code"),
+        ("antigravity_gemini", "Antigravity (Gemini)" if show_partner else "Antigravity"),
+    ]
+    if show_partner:
+        rows.append(("antigravity_partner", "Antigravity (Partner)"))
 
     print("=== AI Usage Remaining (5h & 7d % left) ===")
-    for key, label in (
-        ("claude_code", "Claude Code"),
-        ("antigravity_gemini", "Antigravity (Gemini)"),
-        ("antigravity_partner", "Antigravity (Partner)"),
-    ):
+    for key, label in rows:
         st = providers[key]
         lim = limits.get(key) or DEFAULT_LIMITS[key]
-        rem_5h = max(0.0, min(100.0, 100.0 - (st["w_5h"] / max(1.0, float(lim["5h"]))) * 100.0))
-        rem_7d = max(0.0, min(100.0, 100.0 - (st["w_7d"] / max(1.0, float(lim["7d"]))) * 100.0))
-        r5 = _fmt_reset(st["resets_5h_at"], now_ts) if st["w_5h"] > 0 else "—"
-        r7 = _fmt_reset(st["resets_7d_at"], now_ts) if st["w_7d"] > 0 else "—"
-        tag = "Cal." if calibrated.get(key) else "Est."
-        print(f"  {label:<22} [{tag}]  5h: {rem_5h:5.1f}% ({r5})  |  7d: {rem_7d:5.1f}% ({r7})")
+        res = resolve_pool_remaining(
+            key,
+            st,
+            lim,
+            rate_limits,
+            now_ts,
+            calibrated=bool(calibrated.get(key)),
+        )
+        r5 = _fmt_reset(res["resets_5h_at"], now_ts) if res["resets_5h_at"] is not None else "—"
+        r7 = _fmt_reset(res["resets_7d_at"], now_ts) if res["resets_7d_at"] is not None else "—"
+        print(f"  {label:<22} [{res['tag']}]  5h: {res['rem_5h']:5.1f}% ({r5})  |  7d: {res['rem_7d']:5.1f}% ({r7})")
 
     rl = dual.get("codex_rate_limits")
     if rl:

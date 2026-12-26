@@ -238,21 +238,48 @@ class UsageDB:
             )
         return len(rows)
 
-    def upsert_rate_limit(self, snapshot: dict[str, Any]) -> bool:
-        """Upsert rate-limit snapshot if it is newer than or equal to the existing one."""
+    def upsert_rate_limit(self, snapshot: dict[str, Any], *, merge_windows: bool = False) -> bool:
+        """Upsert rate-limit snapshot; with merge_windows=True preserve non-null/newer per-window values."""
         provider = snapshot["provider"]
         captured_at = int(snapshot["captured_at"])
         with self._connect() as con:
             existing = con.execute(
-                "SELECT captured_at FROM rate_limit_snapshots WHERE provider = ?",
+                "SELECT * FROM rate_limit_snapshots WHERE provider = ?",
                 (provider,),
             ).fetchone()
-            if existing is not None and int(existing["captured_at"]) > captured_at:
-                return False
+            if not merge_windows:
+                if existing is not None and int(existing["captured_at"]) > captured_at:
+                    return False
+
+            def _pick_window(prefix: str) -> tuple[Any, Any, Any]:
+                inc_used = snapshot.get(f"{prefix}_used_pct")
+                inc_win = snapshot.get(f"{prefix}_window_min")
+                inc_rst = snapshot.get(f"{prefix}_resets_at")
+                if not merge_windows or existing is None:
+                    return inc_used, inc_win, inc_rst
+                ex_used = existing[f"{prefix}_used_pct"]
+                ex_win = existing[f"{prefix}_window_min"]
+                ex_rst = existing[f"{prefix}_resets_at"]
+                if inc_rst is None and inc_used is None:
+                    return ex_used, ex_win, ex_rst
+                if ex_rst is not None and (inc_rst is None or int(ex_rst) > int(inc_rst)):
+                    return ex_used, ex_win, ex_rst
+                if ex_rst is not None and inc_rst is not None and int(ex_rst) == int(inc_rst):
+                    if inc_used is None:
+                        return ex_used, ex_win, ex_rst
+                    if int(existing["captured_at"]) > captured_at:
+                        return ex_used, ex_win, ex_rst
+                return inc_used, inc_win, inc_rst
+
+            p_used, p_win, p_rst = _pick_window("primary")
+            s_used, s_win, s_rst = _pick_window("secondary")
+            new_captured_at = max(int(existing["captured_at"]), captured_at) if (merge_windows and existing is not None) else captured_at
 
             raw = snapshot.get("raw_json")
             if raw is not None and not isinstance(raw, str):
                 raw = json.dumps(raw)
+            if merge_windows and raw is None and existing is not None:
+                raw = existing["raw_json"]
 
             con.execute(
                 """
@@ -265,16 +292,16 @@ class UsageDB:
                 """,
                 (
                     provider,
-                    captured_at,
-                    snapshot.get("plan_type"),
-                    snapshot.get("primary_used_pct"),
-                    snapshot.get("primary_window_min"),
-                    snapshot.get("primary_resets_at"),
-                    snapshot.get("secondary_used_pct"),
-                    snapshot.get("secondary_window_min"),
-                    snapshot.get("secondary_resets_at"),
-                    snapshot.get("credits_balance"),
-                    1 if snapshot.get("credits_unlimited") else 0,
+                    new_captured_at,
+                    snapshot.get("plan_type") if snapshot.get("plan_type") is not None else (existing["plan_type"] if (merge_windows and existing is not None) else None),
+                    p_used,
+                    p_win,
+                    p_rst,
+                    s_used,
+                    s_win,
+                    s_rst,
+                    snapshot.get("credits_balance") if snapshot.get("credits_balance") is not None else (existing["credits_balance"] if (merge_windows and existing is not None) else None),
+                    1 if snapshot.get("credits_unlimited") else (int(existing["credits_unlimited"] or 0) if (merge_windows and existing is not None) else 0),
                     raw,
                 ),
             )
@@ -430,9 +457,7 @@ class UsageDB:
             for r in rows:
                 by_provider.setdefault(r["provider"], []).append((int(r["timestamp"]), float(r["w"])))
 
-            rl_row = con.execute(
-                "SELECT * FROM rate_limit_snapshots WHERE provider = 'codex'"
-            ).fetchone()
+            rl_rows = con.execute("SELECT * FROM rate_limit_snapshots").fetchall()
 
         providers_data: dict[str, dict[str, Any]] = {}
         for p, evs in by_provider.items():
@@ -477,11 +502,11 @@ class UsageDB:
                 "oldest_7d_ts": oldest_7d,
             }
 
-        codex_rl = None
-        if rl_row is not None:
+        rate_limits: dict[str, dict[str, Any]] = {}
+        for rl_row in rl_rows:
             p_resets = rl_row["primary_resets_at"]
             s_resets = rl_row["secondary_resets_at"]
-            codex_rl = {
+            rate_limits[str(rl_row["provider"])] = {
                 "captured_at": int(rl_row["captured_at"]),
                 "plan_type": rl_row["plan_type"],
                 "primary_used_pct": rl_row["primary_used_pct"],
@@ -497,5 +522,64 @@ class UsageDB:
         return {
             "now_ts": now,
             "providers": providers_data,
-            "codex_rate_limits": codex_rl,
+            "rate_limits": rate_limits,
+            "codex_rate_limits": rate_limits.get("codex"),
         }
+
+
+def resolve_pool_remaining(
+    provider_key: str,
+    st: dict[str, Any],
+    lim: dict[str, Any],
+    rate_limits: dict[str, dict[str, Any]] | None,
+    now_ts: int,
+    *,
+    calibrated: bool = False,
+) -> dict[str, Any]:
+    """Resolve remaining 5h/7d percentages and reset timestamps for a provider pool."""
+    rl = (rate_limits or {}).get(provider_key)
+    if provider_key in ("antigravity_gemini", "antigravity_partner") and rl is not None:
+        p_used = 0.0 if rl["primary_expired"] else float(rl["primary_used_pct"] or 0.0)
+        s_used = 0.0 if rl["secondary_expired"] else float(rl["secondary_used_pct"] or 0.0)
+        rem_5h = max(0.0, min(100.0, 100.0 - p_used))
+        rem_7d = max(0.0, min(100.0, 100.0 - s_used))
+        r5 = None if rl["primary_expired"] else rl["primary_resets_at"]
+        r7 = None if rl["secondary_expired"] else rl["secondary_resets_at"]
+        return {
+            "rem_5h": rem_5h,
+            "rem_7d": rem_7d,
+            "resets_5h_at": r5,
+            "resets_7d_at": r7,
+            "tag": "Live",
+        }
+
+    lim_5h = max(1.0, float(lim.get("5h") or 1.0))
+    lim_7d = max(1.0, float(lim.get("7d") or 1.0))
+    rem_5h = max(0.0, min(100.0, 100.0 - (float(st["w_5h"]) / lim_5h) * 100.0))
+    rem_7d = max(0.0, min(100.0, 100.0 - (float(st["w_7d"]) / lim_7d) * 100.0))
+    r5 = st["resets_5h_at"] if float(st["w_5h"]) > 0.0 else None
+    r7 = st["resets_7d_at"] if float(st["w_7d"]) > 0.0 else None
+
+    if provider_key == "claude_code" and rl is not None:
+        if (
+            rl["primary_resets_at"] is not None
+            and not rl["primary_expired"]
+            and float(rl["primary_used_pct"] or 0.0) >= 100.0
+        ):
+            rem_5h = 0.0
+            r5 = int(rl["primary_resets_at"])
+        if (
+            rl["secondary_resets_at"] is not None
+            and not rl["secondary_expired"]
+            and float(rl["secondary_used_pct"] or 0.0) >= 100.0
+        ):
+            rem_7d = 0.0
+            r7 = int(rl["secondary_resets_at"])
+
+    return {
+        "rem_5h": rem_5h,
+        "rem_7d": rem_7d,
+        "resets_5h_at": r5,
+        "resets_7d_at": r7,
+        "tag": "Cal." if calibrated else "Est.",
+    }

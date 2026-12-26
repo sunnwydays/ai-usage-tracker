@@ -115,6 +115,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "always_on_top": True,
     "overlay_mode": True,
     "show_advisor": False,
+    "show_antigravity_partner": False,
     "collapsed": False,
     "notify_sound": True,
     "notify_on_needs_input": True,

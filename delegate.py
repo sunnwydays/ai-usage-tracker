@@ -20,7 +20,7 @@ from typing import Any
 
 from advisor import compute_advice
 from config import DB_PATH, DEFAULT_LIMITS, get_plans_root, load_config
-from db import UsageDB
+from db import UsageDB, resolve_pool_remaining
 from parsers import sync_all
 
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -382,27 +382,41 @@ def _compute_pool_percentages(db: UsageDB, cfg: dict[str, Any]) -> tuple[dict[st
     dual = db.query_dual_window_usage(reset_anchors=cfg.get("reset_anchors"))
     now_ts = int(dual["now_ts"])
     providers = dual["providers"]
+    rate_limits = dual.get("rate_limits") or {}
     limits = cfg.get("limits") or DEFAULT_LIMITS
+    calibrated = cfg.get("calibrated") or {}
+    show_partner = bool(cfg.get("show_antigravity_partner", False))
+
+    pool_defs = [
+        ("claude_code", "Claude Code", "Claude"),
+        (
+            "antigravity_gemini",
+            "Antigravity (Gemini)" if show_partner else "Antigravity",
+            "AG Gemini" if show_partner else "Antigravity",
+        ),
+    ]
+    if show_partner:
+        pool_defs.append(("antigravity_partner", "Antigravity (Partner)", "AG Partner"))
 
     pools: dict[str, dict[str, Any]] = {}
-    for key, label, short in (
-        ("claude_code", "Claude Code", "Claude"),
-        ("antigravity_gemini", "Antigravity (Gemini)", "AG Gemini"),
-        ("antigravity_partner", "Antigravity (Partner)", "AG Partner"),
-    ):
+    for key, label, short in pool_defs:
         st = providers[key]
         lim = limits.get(key) or DEFAULT_LIMITS[key]
-        lim_5h = max(1.0, float(lim.get("5h") or DEFAULT_LIMITS[key]["5h"]))
-        lim_7d = max(1.0, float(lim.get("7d") or DEFAULT_LIMITS[key]["7d"]))
-        rem_5h = max(0.0, min(100.0, 100.0 - (st["w_5h"] / lim_5h) * 100.0))
-        rem_7d = max(0.0, min(100.0, 100.0 - (st["w_7d"] / lim_7d) * 100.0))
+        res = resolve_pool_remaining(
+            key,
+            st,
+            lim,
+            rate_limits,
+            now_ts,
+            calibrated=bool(calibrated.get(key)),
+        )
         pools[key] = {
             "label": label,
             "short": short,
-            "rem_5h": round(rem_5h, 1),
-            "rem_7d": round(rem_7d, 1),
-            "resets_5h_at": st["resets_5h_at"],
-            "resets_7d_at": st["resets_7d_at"],
+            "rem_5h": round(res["rem_5h"], 1),
+            "rem_7d": round(res["rem_7d"], 1),
+            "resets_5h_at": res["resets_5h_at"],
+            "resets_7d_at": res["resets_7d_at"],
         }
 
     rl = dual.get("codex_rate_limits")
