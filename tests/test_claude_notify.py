@@ -777,6 +777,13 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
             ["ag-vsc", "claude-sub"],
         )
 
+        # The extension's chats are labelled "App" too, so their own VS Code window dismisses them
+        tracker_fg = {"hwnd": 21, "pid": 200, "exe_name": "code.exe", "title": "main.py - ai-usage-tracker - Visual Studio Code"}
+        self.assertEqual(
+            [s["session_id"] for s in find_alerts_dismissed_by_focus(alerts, tracker_fg, None, True)],
+            ["ag-app"],
+        )
+
         # Away-from-desk guard: fg_changed=False and last_input_ms older than alert -> no dismissal
         self.assertEqual(
             find_alerts_dismissed_by_focus(alerts, vsc_fg, ts_ms - 5000, False),
@@ -995,6 +1002,18 @@ class TestOverlayClaudeAlerts(unittest.TestCase):
             )["hwnd"],
             106,
         )
+        # "App" can also mean the VS Code extension: its folder's window beats an unrelated app window,
+        # but not one showing the chat, and an unrelated VS Code window never matches
+        ag_ext = {
+            "provider": "antigravity_gemini",
+            "source": "App",
+            "project": "ai-tutor-god",
+            "cwd": r"C:\Users\iF3LL\Documents\code grind\ai-tutor-god",
+            "title": "Explain rotations",
+        }
+        self.assertEqual(find_window_for_session(ag_ext, windows)["hwnd"], 101)
+        self.assertEqual(find_window_for_session({**ag_ext, "title": "Task Notification Window Focus"}, windows)["hwnd"], 107)
+        self.assertIsNone(find_window_for_session({**ag_ext, "project": "nope", "cwd": r"C:\nope"}, windows[:5]))
         # Strict source separation: AG VS Code picks code.exe, AG CLI picks terminal
         self.assertEqual(
             find_window_for_session(

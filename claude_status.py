@@ -1069,10 +1069,10 @@ def find_alerts_dismissed_by_focus(
 
         provider = str(s.get("provider") or "claude_code")
         source = str(s.get("source") or "")
-        if provider.startswith("antigravity_") and source not in ("VS Code", "CLI"):
-            if exe == "antigravity.exe":
-                matched.append(s)
-        elif provider in ("claude_code", "codex") or (provider.startswith("antigravity_") and source == "VS Code"):
+        # The VS Code extension keeps its chats in the app's folder, so the hook calls both of them "App"
+        if provider.startswith("antigravity_") and source not in ("VS Code", "CLI") and exe == "antigravity.exe":
+            matched.append(s)
+        elif provider in ("claude_code", "codex") or (provider.startswith("antigravity_") and source != "CLI"):
             if vs_ws is not None and does_vscode_workspace_match_session(vs_ws, s):
                 matched.append(s)
     return matched
@@ -1216,17 +1216,16 @@ def find_window_for_session(
         title = str(w.get("title") or "")
         score = 0
 
-        if provider.startswith("antigravity_") and source not in ("VS Code", "CLI"):
-            if exe == "antigravity.exe":
+        if provider.startswith("antigravity_") and source != "CLI":
+            # The VS Code extension keeps its chats in the app's folder, so the hook calls both of them "App"
+            if exe == "antigravity.exe" and source != "VS Code":
                 if ag_title:
                     score = max(score, _score_antigravity_title_match(title, ag_title))
                 if has_specific_project:
                     score = max(score, _score_antigravity_title_match(title, project))
                 if score == 0:
                     score = 40
-
-        elif provider.startswith("antigravity_") and source == "VS Code":
-            if exe in _VSCODE_EXES:
+            elif exe in _VSCODE_EXES:
                 ws = extract_vscode_workspace_name(title)
                 if ws:
                     if has_specific_project and ws.lower() == project.lower():
@@ -1237,6 +1236,8 @@ def find_window_for_session(
                     score = 60
                 if score == 0 and not has_specific_project and not cwd:
                     score = 30
+                if source != "VS Code":  # an app window showing this chat is surer than a folder's name
+                    score -= 35
 
         elif provider.startswith("antigravity_") and source == "CLI":
             if exe in _TERMINAL_EXES:
