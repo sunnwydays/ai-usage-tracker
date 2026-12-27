@@ -232,14 +232,14 @@ class TestClaudeStatusAndHook(unittest.TestCase):
             _run_hook(
                 {"session_id": "headless-parent", "hook_event_name": "Stop", "cwd": r"C:\Users\iF3LL\Documents\proj"},
                 status_dir,
-                extra_env={"CLAUDE_NOTIFY_TEST_PARENT_CMD": "claude -p --model opus --no-session-persistence"},
+                extra_env={"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_NOTIFY_TEST_PARENT_CMD": "claude -p --model opus --no-session-persistence"},
             )
             self.assertFalse((status_dir / "headless-parent.json").exists())
 
             _run_hook(
                 {"session_id": "interactive-parent", "hook_event_name": "Stop", "cwd": r"C:\Users\iF3LL\Documents\proj"},
                 status_dir,
-                extra_env={"CLAUDE_NOTIFY_TEST_PARENT_CMD": "claude --resume abc"},
+                extra_env={"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_NOTIFY_TEST_PARENT_CMD": "claude --resume abc"},
             )
             self.assertTrue((status_dir / "interactive-parent.json").exists())
 
