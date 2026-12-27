@@ -93,7 +93,7 @@ DEFAULT_RESET_ANCHORS: dict[str, dict[str, Any]] = {
         "5h": None,
         "7d": None,
         "weekly_fixed": True,
-        "daily_5h_triggers": ["05:05", "10:15", "15:25"],
+        "daily_5h_triggers": ["05:05", "10:15", "15:25", "20:35"],
     },
     "antigravity_gemini": {
         "5h": None,

@@ -120,6 +120,8 @@ powershell -ExecutionPolicy Bypass -File .\install_task_scheduler.ps1   # option
 
 **Start with Windows** (in `⚙` or the tray menu) adds a minimized launcher to your Startup folder.
 
+**Start the 5h windows on time.** `install_hi_task.ps1` registers a Windows task that runs `hi.py` at 05:05, 10:15, 15:25 and 20:35, waking the PC if it's asleep. It says hi to Codex and Antigravity on cheap models and logs to `data/hi.log`. If a window is already open, that hi changes nothing. Claude uses its own cloud scheduled tasks; its times are in `daily_5h_triggers`.
+
 ## Files
 
 | File | Role |
@@ -132,5 +134,6 @@ powershell -ExecutionPolicy Bypass -File .\install_task_scheduler.ps1   # option
 | `claude_status.py` | Completion alerts, chimes, focus matching |
 | `task_queue.py`, `queue_service.py`, `queue_runner.py`, `queue_window.py` | Queue store, inbox, worker runs, window |
 | `delegate.py`, `skills/delegate/SKILL.md` | Router CLI and Claude Code skill |
+| `hi.py`, `install_hi_task.ps1` | Scheduled hi that starts the 5h windows |
 | `config.py` | `.env` loading, defaults, Startup launcher |
 | `tests/` | Unit tests |
